@@ -10,13 +10,17 @@ from __future__ import annotations
 
 from adminkit_mcp.client import AdminKitClient
 from adminkit_mcp.envelope import ToolResponse
-from adminkit_mcp.tools._common import call_tools_api
+from adminkit_mcp.tools._common import call_tools_api, invalid_input, validate_text_input
 
 TOOL = "ipv6_info"
 IPV6_INFO_PAGE = "https://adminkit.net/tools/"
+MAX_IP_LENGTH = 64
 
 
 async def ipv6_info(client: AdminKitClient, ip: str) -> ToolResponse:
+    problem = validate_text_input("ip", ip, max_length=MAX_IP_LENGTH)
+    if problem is not None:
+        return invalid_input(TOOL, problem, report_url=IPV6_INFO_PAGE)
     outcome = await call_tools_api(client, TOOL, "ipv6-info", params={"ip": ip}, report_url=IPV6_INFO_PAGE)
     if isinstance(outcome, ToolResponse):
         return outcome

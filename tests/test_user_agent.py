@@ -3,12 +3,12 @@ from __future__ import annotations
 import httpx
 
 from adminkit_mcp.client import AdminKitClient
-from adminkit_mcp.tools.user_agent import user_agent
+from adminkit_mcp.tools.user_agent import MAX_UA_LENGTH, user_agent
 from fakes.fake_api import (
     all_not_implemented_api,
     json_handler,
     make_client,
-    problem_payload,
+    make_recording_client,
     user_agent_payload,
 )
 
@@ -69,19 +69,18 @@ async def test_user_agent_tool_calls_correct_path_with_ua_param() -> None:
 
 
 async def test_user_agent_tool_rejects_oversized_input() -> None:
-    api = make_client(
-        {
-            ("GET", "/v1/tools/user-agent"): json_handler(
-                422, problem_payload(detail="ua must be at most 512 characters.")
-            )
-        },
+    calls: list[str] = []
+    api = make_recording_client(
+        calls,
+        {("GET", "/v1/tools/user-agent"): json_handler(200, user_agent_payload())},
         base_url="https://api.adminkit.net",
     )
     site = all_not_implemented_api(base_url="https://adminkit.net")
     client = AdminKitClient(api, site)
     try:
-        result = await user_agent(client, "x" * 1000)
+        result = await user_agent(client, "x" * (MAX_UA_LENGTH + 1))
     finally:
         await client.aclose()
+    assert calls == []
     assert result.status == "error"
-    assert "at most" in result.result["message"]
+    assert result.result == {"message": f"ua must be at most {MAX_UA_LENGTH} characters."}

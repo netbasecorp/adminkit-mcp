@@ -10,13 +10,17 @@ from __future__ import annotations
 
 from adminkit_mcp.client import AdminKitClient
 from adminkit_mcp.envelope import ToolResponse
-from adminkit_mcp.tools._common import call_tools_api
+from adminkit_mcp.tools._common import call_tools_api, invalid_input, validate_text_input
 
 TOOL = "subnet_calc"
 SUBNET_CALC_PAGE = "https://adminkit.net/tools/subnet-calculator/"
+MAX_CIDR_LENGTH = 64
 
 
 async def subnet_calc(client: AdminKitClient, cidr: str) -> ToolResponse:
+    problem = validate_text_input("cidr", cidr, max_length=MAX_CIDR_LENGTH)
+    if problem is not None:
+        return invalid_input(TOOL, problem, report_url=SUBNET_CALC_PAGE)
     outcome = await call_tools_api(client, TOOL, "subnet", params={"cidr": cidr}, report_url=SUBNET_CALC_PAGE)
     if isinstance(outcome, ToolResponse):
         return outcome

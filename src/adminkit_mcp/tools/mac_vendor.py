@@ -9,13 +9,17 @@ from __future__ import annotations
 
 from adminkit_mcp.client import AdminKitClient
 from adminkit_mcp.envelope import ToolResponse
-from adminkit_mcp.tools._common import call_tools_api
+from adminkit_mcp.tools._common import call_tools_api, invalid_input, validate_text_input
 
 TOOL = "mac_vendor"
 MAC_VENDOR_PAGE = "https://adminkit.net/tools/mac-lookup/"
+MAX_MAC_LENGTH = 32
 
 
 async def mac_vendor(client: AdminKitClient, mac: str) -> ToolResponse:
+    problem = validate_text_input("mac", mac, max_length=MAX_MAC_LENGTH)
+    if problem is not None:
+        return invalid_input(TOOL, problem, report_url=MAC_VENDOR_PAGE)
     outcome = await call_tools_api(
         client, TOOL, "mac-vendor", params={"mac": mac}, report_url=MAC_VENDOR_PAGE
     )

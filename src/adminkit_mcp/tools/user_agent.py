@@ -9,13 +9,18 @@ from __future__ import annotations
 
 from adminkit_mcp.client import AdminKitClient
 from adminkit_mcp.envelope import ToolResponse
-from adminkit_mcp.tools._common import call_tools_api
+from adminkit_mcp.tools._common import call_tools_api, invalid_input, validate_text_input
 
 TOOL = "user_agent"
 USER_AGENT_PAGE = "https://adminkit.net/tools/user-agent/"
+# Same cap as the platform's `_UA_MAX_LENGTH` (platform/adminkit/tools/service.py).
+MAX_UA_LENGTH = 512
 
 
 async def user_agent(client: AdminKitClient, ua: str) -> ToolResponse:
+    problem = validate_text_input("ua", ua, max_length=MAX_UA_LENGTH)
+    if problem is not None:
+        return invalid_input(TOOL, problem, report_url=USER_AGENT_PAGE)
     outcome = await call_tools_api(client, TOOL, "user-agent", params={"ua": ua}, report_url=USER_AGENT_PAGE)
     if isinstance(outcome, ToolResponse):
         return outcome
