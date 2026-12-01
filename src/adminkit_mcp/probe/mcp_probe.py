@@ -30,7 +30,12 @@ import httpx
 
 from adminkit_mcp import __version__
 from adminkit_mcp.probe.sse import StreamLimitError, iter_capped_lines, iter_sse_events
-from adminkit_mcp.probe.targets import PrivateTargetError, check_target_allowed, pinned_async_client
+from adminkit_mcp.probe.targets import (
+    PrivateTargetError,
+    check_target_allowed,
+    pinned_async_client,
+    probe_url_problem,
+)
 
 ProbeStatus = Literal["ok", "warn", "fail", "error", "skipped"]
 Severity = Literal["info", "low", "medium", "high", "critical"]
@@ -201,7 +206,13 @@ async def probe_mcp_endpoint(
 
     `timeout` bounds each request; `deadline` (seconds) bounds the whole probe, and
     `limits` caps the bytes read from any response body or SSE event.
+
+    A URL that is not http(s) or does not parse (bad IPv6 literal, port out of range, no
+    host) is reported as an `error` result ("invalid URL: ...") without any network access.
     """
+    problem = probe_url_problem(url)
+    if problem is not None:
+        return _error(url, f"invalid URL: {problem}")
     loop = asyncio.get_running_loop()
     deadline_at = loop.time() + deadline
     try:
@@ -484,6 +495,9 @@ def _origin(url: str) -> tuple[str, str, int | None]:
 
 async def _hop_refusal(url: str, allow_private: bool) -> str | None:
     """Why a server-supplied follow-up URL must not be requested, or None if it may be."""
+    problem = probe_url_problem(url)
+    if problem is not None:
+        return f"invalid URL: {problem}"
     try:
         await check_target_allowed(url, allow_private=allow_private)
     except PrivateTargetError as exc:
@@ -545,13 +559,18 @@ async def _legacy_session(url: str, ctx: _ProbeContext, progress: _LegacyProgres
         if endpoint is None:
             return _TransportResult(auth_required=True, init_status=resp.status_code)
 
-        message_url = urljoin(sse_url, endpoint)
         # The endpoint comes from the probed server: never let it move the probe to
-        # another origin, and vet it like the user URL.
+        # another origin, and vet it like the user URL. A malformed one ("http://[::1",
+        # port out of range) makes urljoin/urlsplit raise ValueError; refuse it instead.
         reason: str | None = None
-        if _origin(message_url) != _origin(sse_url):
-            reason = "SSE message endpoint is not on the same origin as the SSE stream"
-        else:
+        message_url = ""
+        try:
+            message_url = urljoin(sse_url, endpoint)
+            if _origin(message_url) != _origin(sse_url):
+                reason = "SSE message endpoint is not on the same origin as the SSE stream"
+        except ValueError as exc:
+            reason = f"SSE message endpoint is not a valid URL: {exc}"
+        if reason is None:
             reason = await _hop_refusal(message_url, ctx.allow_private)
         if reason is not None:
             ctx.refused_hops.append({"hop": "sse_message_endpoint", "reason": reason})

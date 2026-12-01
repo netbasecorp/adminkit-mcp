@@ -242,6 +242,27 @@ def test_unreachable_target_always_fails() -> None:
     check("Status: **error**" in summary, "expected error status in summary")
 
 
+MALFORMED_URLS = ("http://[::1", "https://host:99999/", "ftp://example.test/")
+
+
+def test_malformed_url_reports_error_with_outputs() -> None:
+    """A URL that does not parse (bad IPv6 literal, port out of range) or is not http(s) is an
+    `error` result, not a traceback: summary and outputs are written, score is empty,
+    findings-json is a valid (empty) JSON array, and the step fails regardless of fail-on."""
+    for url in MALFORMED_URLS:
+        for allow_private in (False, True):
+            code, summary, outputs = run_scan(url, "none", allow_private=allow_private)
+            check(code == 1, f"{url!r}: invalid URL must fail even with fail-on=none, got {code}")
+            check("Status: **error**" in summary, f"{url!r}: expected error status, got: {summary}")
+            check("invalid URL:" in summary, f"{url!r}: expected 'invalid URL:' summary, got: {summary}")
+            check("Traceback" not in summary, f"{url!r}: summary must not contain a traceback")
+            check(outputs.get("score") == "", f"{url!r}: expected empty score, got {outputs.get('score')!r}")
+            check(
+                json.loads(outputs.get("findings-json", "null")) == [],
+                f"{url!r}: findings-json must be a valid empty JSON array, got {outputs!r}",
+            )
+
+
 def test_private_target_without_allow_private_is_skipped() -> None:
     server, base_url = start_server(FakeMcpConfig(require_auth=False, tool_names=()))
     url = base_url + "/mcp"
@@ -463,6 +484,7 @@ def main() -> int:
     test_warn_only_target()
     test_critical_target()
     test_unreachable_target_always_fails()
+    test_malformed_url_reports_error_with_outputs()
     test_private_target_without_allow_private_is_skipped()
     test_timeout_seconds_input_declared()
     test_timeout_seconds_validation()

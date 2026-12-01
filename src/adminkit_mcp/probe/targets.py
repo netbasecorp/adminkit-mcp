@@ -201,6 +201,25 @@ async def classify_hosted_target(value: str) -> tuple[HostedTargetVerdict, str |
     return "public", host
 
 
+def probe_url_problem(url: str) -> str | None:
+    """Why `url` cannot be probed over HTTP, or `None` if it can: the scheme must be http or
+    https and the URL must parse to a host with a valid port. `urlsplit` raises `ValueError`
+    for a malformed IPv6 literal ("http://[::1") and `.port` for an out-of-range or
+    non-numeric port, so callers check this before anything else touches the URL."""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        parts.port  # noqa: B018 -- raises ValueError on a malformed port
+    except ValueError as exc:
+        return str(exc)
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        return f"scheme must be http or https, got {scheme or 'none'!r}"
+    if not host:
+        return "no host"
+    return None
+
+
 async def check_target_allowed(url: str, *, allow_private: bool) -> None:
     """Raises `PrivateTargetError` if `url`'s host is private/loopback and not allowed."""
     if allow_private:
