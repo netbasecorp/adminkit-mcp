@@ -93,7 +93,8 @@ def _str_or_none(value: Any) -> str | None:
 
 
 def map_error(tool: str, response: httpx.Response, *, action: str) -> ToolResponse:
-    """Maps a 4xx/5xx (other than 404/501, which the client raises as `ApiUnavailable`).
+    """Maps a 4xx (other than 404, which the client raises as `ApiUnavailable`; 5xx and
+    transport errors arrive as `ApiOutage` and map to `unreachable`).
     `action` is lowercase for use mid-sentence, e.g. "listing assets"."""
     detail = _problem_detail(response)
     if response.status_code in (401, 403):

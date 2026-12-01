@@ -32,6 +32,20 @@ class ApiUnavailable(Exception):
         self.detail = detail
 
 
+class ApiOutage(ApiUnavailable):
+    """Raised when the Check API cannot be reached at all (`httpx.TransportError`: connect
+    refused, DNS failure, timeout) or answers with a 5xx. Subclasses `ApiUnavailable`, so every
+    tool that already falls back to the site function on 404/501 also falls back on an outage.
+
+    `status_code` is the 5xx code, or 0 when no response arrived; `response` is the 5xx
+    response (None for a transport error), for callers that give some 5xx codes a documented
+    meaning (e.g. `/v1/ai/explain`'s 502/503)."""
+
+    def __init__(self, status_code: int, detail: str = "", *, response: httpx.Response | None = None) -> None:
+        super().__init__(status_code, detail)
+        self.response = response
+
+
 class ApiRateLimited(httpx.HTTPStatusError):
     """Raised on HTTP 429 from the Check API or the fallback site. Subclasses
     `httpx.HTTPStatusError`, so existing `except httpx.HTTPStatusError` handlers keep working.
@@ -182,14 +196,20 @@ class AdminKitClient:
         await self._site_client.aclose()
 
     async def call_api(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
-        """Call `/v1/...` on the Check API. Raises `ApiUnavailable` on 404/501 and
+        """Call `/v1/...` on the Check API. Raises `ApiUnavailable` on 404/501, `ApiOutage` (a
+        subclass of `ApiUnavailable`) on a transport error or any other 5xx, and
         `ApiRateLimited` on 429 (never retried automatically)."""
         await self._rate_limiter.acquire()
-        response = await self._api_client.request(method, path, **kwargs)
+        try:
+            response = await self._api_client.request(method, path, **kwargs)
+        except httpx.TransportError as exc:
+            raise ApiOutage(0, type(exc).__name__) from exc
         if response.status_code in (404, 501):
             raise ApiUnavailable(response.status_code, response.text[:200])
         if response.status_code == 429:
             raise ApiRateLimited(response)
+        if response.status_code >= 500:
+            raise ApiOutage(response.status_code, response.text[:200], response=response)
         response.raise_for_status()
         return response
 

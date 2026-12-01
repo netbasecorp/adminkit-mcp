@@ -23,7 +23,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--http",
         metavar="[HOST]:PORT",
-        help="serve streamable HTTP on this host:port instead of stdio, e.g. --http :8080",
+        type=_parse_http_target,
+        help="serve streamable HTTP on this host:port instead of stdio, e.g. --http :8080, "
+        "--http 0.0.0.0:8080 or --http [::1]:8080 (IPv6 hosts in brackets)",
     )
     parser.add_argument(
         "--allow-private",
@@ -44,7 +46,20 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 
 def _parse_http_target(value: str) -> tuple[str, int]:
-    host, _, port_s = value.rpartition(":")
+    """Parses `--http [HOST]:PORT` into (host, port); an empty host means 127.0.0.1. IPv6 hosts
+    must be bracketed (`[::1]:8080`) and are returned without brackets, since uvicorn binds
+    to the bare address. Raises `ArgumentTypeError` so argparse prints a usage error."""
+    host, sep, port_s = value.strip().rpartition(":")
+    if not sep:
+        raise argparse.ArgumentTypeError(f"expected [HOST]:PORT, got {value!r} (missing ':PORT')")
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+        if ":" not in host:
+            raise argparse.ArgumentTypeError(f"brackets are only for IPv6 hosts, got {value!r}")
+    elif ":" in host or "[" in host or "]" in host:
+        raise argparse.ArgumentTypeError(f"IPv6 hosts must be in brackets, e.g. [::1]:8080; got {value!r}")
+    if not (port_s.isascii() and port_s.isdigit()) or not 1 <= int(port_s) <= 65535:
+        raise argparse.ArgumentTypeError(f"port must be a number from 1 to 65535, got {port_s!r}")
     return (host or "127.0.0.1", int(port_s))
 
 
@@ -77,7 +92,7 @@ def main(argv: list[str] | None = None) -> int:
         async with AdminKitClient.from_settings(settings) as client:
             mcp = build_server(client, settings=settings)
             if args.http:
-                host, port = _parse_http_target(args.http)
+                host, port = args.http
                 mcp.settings.host = host
                 mcp.settings.port = port
                 app = build_hosted_http_app(mcp, settings=settings)

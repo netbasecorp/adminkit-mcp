@@ -1,8 +1,10 @@
 """`check_mcp_endpoint` tool (spec section 18.8): MCP server exposure probe.
 
 Prefers `/v1/check/mcp-endpoint` on the live Check API; otherwise runs the local,
-own-implementation probe in `adminkit_mcp.probe.mcp_probe`. `tools/call` is never sent by
-either path.
+own-implementation probe in `adminkit_mcp.probe.mcp_probe`. With `allow_private` (CI probing
+its own loopback/private fixtures) the API is skipped entirely: such URLs are internal, the
+public API could not reach them anyway, and they must not be sent to api.adminkit.net.
+`tools/call` is never sent by either path.
 """
 
 from __future__ import annotations
@@ -17,11 +19,14 @@ MCP_CHECK_PAGE = "https://adminkit.net/tools/mcp-check/"
 
 
 async def check_mcp_endpoint(client: AdminKitClient, url: str, allow_private: bool = False) -> ToolResponse:
-    try:
-        resp = await client.call_api("POST", "/v1/check/mcp-endpoint", json={"target": url, "options": {}})
-        return map_check_result(TOOL, resp.json(), fallback_report_url=MCP_CHECK_PAGE)
-    except ApiUnavailable:
-        pass
+    if not allow_private:
+        try:
+            resp = await client.call_api(
+                "POST", "/v1/check/mcp-endpoint", json={"target": url, "options": {}}
+            )
+            return map_check_result(TOOL, resp.json(), fallback_report_url=MCP_CHECK_PAGE)
+        except ApiUnavailable:
+            pass
 
     # Never reuse `client`'s httpx clients here: they carry the AdminKit API key header,
     # which must not be sent to an arbitrary third-party URL being probed.

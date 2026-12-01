@@ -124,3 +124,33 @@ async def test_check_mcp_endpoint_prefers_live_api_when_available() -> None:
         await client.aclose()
     assert result.status == "ok"
     assert result.result["check"] == "machine.mcp"
+
+
+async def test_allow_private_skips_check_api(fake_mcp_server) -> None:  # type: ignore[no-untyped-def]
+    """With allow_private the (internal) URL must never be sent to the public Check API: zero API
+    calls, and the local probe still runs against the loopback fixture."""
+    from fakes.fake_api import check_result_payload, json_handler, make_recording_client
+
+    calls: list[str] = []
+    api = make_recording_client(
+        calls,
+        {
+            ("POST", "/v1/check/mcp-endpoint"): json_handler(
+                200, check_result_payload(check="machine.mcp", target="x", status="ok")
+            )
+        },
+        base_url="https://api.adminkit.net",
+    )
+    site_calls: list[str] = []
+    site = make_recording_client(site_calls, {}, base_url="https://adminkit.net")
+    client = AdminKitClient(api, site)
+    config = FakeMcpConfig(require_auth=False, tool_names=("search",))
+    base_url = fake_mcp_server(config)
+    try:
+        result = await check_mcp_endpoint(client, base_url + "/mcp", allow_private=True)
+    finally:
+        await client.aclose()
+    assert calls == []
+    assert site_calls == []
+    assert result.result["url"] == base_url + "/mcp"
+    assert "initialize" in config.received_methods

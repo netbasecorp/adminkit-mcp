@@ -387,3 +387,113 @@ async def test_hosted_unresolvable_name_refused_only_for_connecting_tools(
         await refuse_private_target("dns_lookup", "127.0.0.1.", report_url=None, require_resolvable=False)
         is not None
     )
+
+
+async def _post_initialize(
+    app: Any, *, base_url: str, headers: dict[str, str] | None = None
+) -> httpx.Response:
+    async with _run_asgi_lifespan(app):
+        transport = httpx.ASGITransport(app=app, client=("203.0.113.5", 12345))
+        async with httpx.AsyncClient(transport=transport, base_url=base_url) as http_client:
+            return await http_client.post(
+                "/mcp", content=_INITIALIZE_BODY, headers={**_MCP_HEADERS, **(headers or {})}
+            )
+
+
+async def test_hosted_app_accepts_public_host_header() -> None:
+    """FastMCP auto-enables a loopback-only Host allow-list for its default host 127.0.0.1; the
+    hosted app must replace it, or every request for mcp.adminkit.net gets 421."""
+    client = AdminKitClient(
+        all_not_implemented_api(), all_not_implemented_api(base_url="https://adminkit.net")
+    )
+    app = _hosted_app(for_hosted_http(Settings()), client=client)
+    try:
+        resp = await _post_initialize(
+            app, base_url="https://mcp.adminkit.net", headers={"Origin": "https://mcp.adminkit.net"}
+        )
+    finally:
+        await client.aclose()
+    assert resp.status_code != 421
+    assert resp.status_code == 200
+    assert resp.text.startswith("event: message")
+
+
+async def test_hosted_app_rejects_host_not_on_allow_list() -> None:
+    client = AdminKitClient(
+        all_not_implemented_api(), all_not_implemented_api(base_url="https://adminkit.net")
+    )
+    app = _hosted_app(for_hosted_http(Settings()), client=client)
+    try:
+        resp = await _post_initialize(app, base_url="http://rebind.example")
+    finally:
+        await client.aclose()
+    assert resp.status_code == 421
+
+
+async def test_local_app_keeps_rebinding_protection() -> None:
+    """A non-hosted server (stdio/local settings) keeps the SDK's loopback-only DNS-rebinding
+    protection: its streamable-HTTP app answers a foreign Host with 421 and loopback with 200."""
+    client = AdminKitClient(
+        all_not_implemented_api(), all_not_implemented_api(base_url="https://adminkit.net")
+    )
+
+    def local_app() -> Any:
+        mcp = build_server(client, settings=Settings())
+        # Stateless only so the test leaves no open session stream; transport security is
+        # untouched by this setting.
+        mcp.settings.stateless_http = True
+        return mcp.streamable_http_app()
+
+    try:
+        foreign = await _post_initialize(local_app(), base_url="http://mcp.adminkit.net")
+        local = await _post_initialize(local_app(), base_url=_BASE_URL)
+    finally:
+        await client.aclose()
+    assert foreign.status_code == 421
+    assert local.status_code == 200
+
+
+async def test_allowed_hosts_env_overrides_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ADMINKIT_MCP_ALLOWED_HOSTS", " mcp.example.net , ")
+    settings = for_hosted_http(Settings.from_env())
+    assert settings.hosted_allowed_hosts == ("mcp.example.net",)
+    client = AdminKitClient(
+        all_not_implemented_api(), all_not_implemented_api(base_url="https://adminkit.net")
+    )
+    try:
+        allowed = await _post_initialize(
+            _hosted_app(settings, client=client), base_url="https://mcp.example.net"
+        )
+        default_name = await _post_initialize(
+            _hosted_app(settings, client=client), base_url="https://mcp.adminkit.net"
+        )
+        bad_origin = await _post_initialize(
+            _hosted_app(settings, client=client),
+            base_url="https://mcp.example.net",
+            headers={"Origin": "https://attacker.example"},
+        )
+    finally:
+        await client.aclose()
+    assert allowed.status_code == 200
+    assert default_name.status_code == 421
+    assert bad_origin.status_code == 403
+
+
+async def test_allowed_hosts_star_disables_host_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ADMINKIT_MCP_ALLOWED_HOSTS", "*")
+    settings = for_hosted_http(Settings.from_env())
+    client = AdminKitClient(
+        all_not_implemented_api(), all_not_implemented_api(base_url="https://adminkit.net")
+    )
+    try:
+        resp = await _post_initialize(
+            _hosted_app(settings, client=client), base_url="http://internal-lb.example"
+        )
+    finally:
+        await client.aclose()
+    assert resp.status_code == 200
+
+
+def test_allowed_hosts_default_when_env_blank(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ADMINKIT_MCP_ALLOWED_HOSTS", "  ")
+    assert "mcp.adminkit.net" in Settings.from_env().hosted_allowed_hosts

@@ -236,3 +236,44 @@ async def test_dns_lookup_site_fallback_for_naptr() -> None:
     assert seen == [{"name": "example.com", "type": "NAPTR"}]
     assert result.result["type"] == "NAPTR"
     assert result.result["answers"] == answers
+
+
+async def test_dns_lookup_falls_back_on_connect_error() -> None:
+    """An unreachable Check API (connection refused / DNS failure / timeout) must reach the site
+    fallback the README promises, not escape as a tool error."""
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused (mocked)", request=request)
+
+    api = httpx.AsyncClient(transport=httpx.MockTransport(refuse), base_url="https://api.adminkit.net")
+    answers = [{"name": "example.com", "type": "A", "ttl": 300, "data": "192.0.2.10"}]
+    site = make_client(
+        {("GET", "/api/dns"): json_handler(200, dns_payload(name="example.com", type_="A", answers=answers))},
+        base_url="https://adminkit.net",
+    )
+    client = AdminKitClient(api, site)
+    try:
+        result = await dns_lookup(client, "example.com", "A")
+    finally:
+        await client.aclose()
+    assert result.status == "ok"
+    assert result.result["answers"] == answers
+
+
+async def test_dns_lookup_falls_back_on_api_503() -> None:
+    api = make_client(
+        {("POST", "/v1/check/dns"): json_handler(503, {"title": "Service Unavailable", "status": 503})},
+        base_url="https://api.adminkit.net",
+    )
+    answers = [{"name": "example.com", "type": "A", "ttl": 300, "data": "192.0.2.10"}]
+    site = make_client(
+        {("GET", "/api/dns"): json_handler(200, dns_payload(name="example.com", type_="A", answers=answers))},
+        base_url="https://adminkit.net",
+    )
+    client = AdminKitClient(api, site)
+    try:
+        result = await dns_lookup(client, "example.com", "A")
+    finally:
+        await client.aclose()
+    assert result.status == "ok"
+    assert result.result["answers"] == answers

@@ -9,8 +9,11 @@ non-zero according to `--fail-on`.
 
 The whole probe runs under an overall `--timeout-seconds` bound (default 60, 5..600): a
 slow or hostile endpoint must not be able to hold a CI job until GitHub's 6 h job limit.
-A timed-out scan is reported as status `error` and, like any other scan that could not
-complete, fails the step regardless of `--fail-on`.
+The probe's own overall deadline is set just under that bound, so the probe normally stops
+itself and reports which hop was cut; `asyncio.wait_for` is only the backstop. A timed-out
+scan, or a partial scan whose evidence shows the probe's deadline cut a hop, is reported as
+status `error` and, like any other scan that could not complete, fails the step regardless of
+`--fail-on`.
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ import asyncio
 import json
 import os
 import sys
+from dataclasses import replace
 
 from adminkit_mcp.probe.mcp_probe import McpProbeResult, probe_mcp_endpoint
 
@@ -27,6 +31,9 @@ _FAIL_ON_CHOICES = ("none", "warning", "critical")
 TIMEOUT_DEFAULT_SECONDS = 60
 TIMEOUT_MIN_SECONDS = 5
 TIMEOUT_MAX_SECONDS = 600
+# The probe deadline is this much shorter than timeout-seconds, so the probe (deadline plus its
+# own 0.5 s grace) finishes and reports the cut hop before the outer wait_for fires.
+PROBE_DEADLINE_MARGIN_SECONDS = 1.0
 
 
 def _timeout_seconds(value: str) -> int:
@@ -107,17 +114,42 @@ def _write_github_output(path: str, result: McpProbeResult, findings_json: str) 
         fh.write(f"findings-json={findings_json}\n")
 
 
+def _timed_out_message(timeout_seconds: float) -> str:
+    return (
+        f"Scan timed out after {timeout_seconds:g} s (timeout-seconds) before the endpoint "
+        "finished answering; the step fails regardless of fail-on."
+    )
+
+
+def _deadline_cut(result: McpProbeResult) -> bool:
+    """Whether the probe's own deadline cut (or skipped) any hop, per its evidence limits."""
+    limits = result.evidence.get("limits")
+    if not isinstance(limits, list):
+        return False
+    return any(isinstance(note, dict) and note.get("limit") == "deadline" for note in limits)
+
+
 async def _run(url: str, *, allow_private: bool, timeout_seconds: float) -> tuple[McpProbeResult, bool]:
     """Returns (result, timed_out). On timeout the probe task is cancelled and an `error`
-    result is synthesised, so the summary/outputs are still written."""
+    result is synthesised, so the summary/outputs are still written. A result the probe's own
+    deadline cut short is incomplete, so it becomes `error` too (findings it did gather are
+    kept for the summary; the score is dropped since it would rate a partial scan)."""
+    probe_deadline = max(timeout_seconds - PROBE_DEADLINE_MARGIN_SECONDS, 1.0)
     try:
-        result = await asyncio.wait_for(probe_mcp_endpoint(url, allow_private=allow_private), timeout_seconds)
-    except TimeoutError:
-        message = (
-            f"Scan timed out after {timeout_seconds:g} s (timeout-seconds) before the endpoint "
-            "finished answering; the step fails regardless of fail-on."
+        result = await asyncio.wait_for(
+            probe_mcp_endpoint(url, allow_private=allow_private, deadline=probe_deadline), timeout_seconds
         )
-        return McpProbeResult(url=url, status="error", summary=message, score=None), True
+    except TimeoutError:
+        return McpProbeResult(
+            url=url, status="error", summary=_timed_out_message(timeout_seconds), score=None
+        ), True
+    if _deadline_cut(result):
+        return replace(
+            result,
+            status="error",
+            summary=f"{_timed_out_message(timeout_seconds)} ({result.summary})",
+            score=None,
+        ), False
     return result, False
 
 

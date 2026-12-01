@@ -3,9 +3,10 @@
 Runs whois, TLS, and HTTP-header checks against the live Check API (`/v1/check/whois`,
 `/v1/check/tls`, `/v1/check/http-headers`) in parallel and combines them into one result.
 There is no site-function fallback for this tool (only `ip`, `dns`, `mailauth` have one),
-so a sub-check that cannot be reached is dropped from the aggregate rather than
-fabricated; if none of the three can be reached this returns a structured "could not be
-reached" result instead of a partial one.
+so a sub-check that cannot be reached (404/501, an outage, or any other error) is dropped
+from the aggregate rather than fabricated, without affecting the other two; if none of the
+three can be reached this returns a structured "could not be reached" result instead of a
+partial one.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from adminkit_mcp.client import AdminKitClient, ApiUnavailable
+from adminkit_mcp.client import AdminKitClient, ApiRateLimited, ApiUnavailable
 from adminkit_mcp.envelope import ToolResponse, ToolStatus
 from adminkit_mcp.tools._common import map_check_result
 
@@ -23,10 +24,22 @@ _SUB_CHECKS = ("whois", "tls", "http-headers")
 
 
 async def check_domain(client: AdminKitClient, domain: str) -> ToolResponse:
-    results = await asyncio.gather(*(_run_sub_check(client, domain, kind) for kind in _SUB_CHECKS))
-    pairs = zip(_SUB_CHECKS, results, strict=True)
-    available = {kind: result for kind, result in pairs if result is not None}
+    results = await asyncio.gather(
+        *(_run_sub_check(client, domain, kind) for kind in _SUB_CHECKS), return_exceptions=True
+    )
+    available: dict[str, dict[str, Any]] = {}
+    rate_limited: ApiRateLimited | None = None
+    for kind, result in zip(_SUB_CHECKS, results, strict=True):
+        if isinstance(result, ApiRateLimited):
+            rate_limited = result
+        elif isinstance(result, BaseException):
+            if not isinstance(result, Exception):
+                raise result  # never swallow cancellation/KeyboardInterrupt
+        elif result is not None:
+            available[kind] = result
 
+    if not available and rate_limited is not None:
+        raise rate_limited  # surfaced as the standard rate-limited envelope by server.py
     if not available:
         return ToolResponse(
             tool=TOOL,

@@ -17,6 +17,17 @@ DEFAULT_HOSTED_RATE_LIMIT_BURST = 5.0
 # Hosted tool calls are small JSON-RPC requests (a domain, an IP, a URL) -- far below the MCP
 # SDK's own 4 MiB default -- so a public anonymous endpoint caps the request body much lower.
 DEFAULT_HOSTED_MAX_BODY_BYTES = 64 * 1024
+# Host headers the hosted endpoint answers (DNS-rebinding allow-list, see
+# `hosted.hosted_transport_security`): the public name, plus loopback for health checks on the
+# box itself. `host:*` matches that host with any explicit port. Override with a
+# comma-separated ADMINKIT_MCP_ALLOWED_HOSTS; the single value `*` turns the check off.
+DEFAULT_HOSTED_ALLOWED_HOSTS: tuple[str, ...] = (
+    "mcp.adminkit.net",
+    "mcp.adminkit.net:*",
+    "127.0.0.1:*",
+    "localhost:*",
+    "[::1]:*",
+)
 
 
 @dataclass(frozen=True)
@@ -34,6 +45,7 @@ class Settings:
     hosted_rate_limit_per_minute: float = DEFAULT_HOSTED_RATE_LIMIT_PER_MINUTE
     hosted_rate_limit_burst: float = DEFAULT_HOSTED_RATE_LIMIT_BURST
     hosted_max_body_bytes: int = DEFAULT_HOSTED_MAX_BODY_BYTES
+    hosted_allowed_hosts: tuple[str, ...] = DEFAULT_HOSTED_ALLOWED_HOSTS
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -58,7 +70,14 @@ class Settings:
             hosted_max_body_bytes=int(
                 os.environ.get("ADMINKIT_MCP_HOSTED_MAX_BODY_BYTES", DEFAULT_HOSTED_MAX_BODY_BYTES)
             ),
+            hosted_allowed_hosts=_parse_host_list(os.environ.get("ADMINKIT_MCP_ALLOWED_HOSTS", "")),
         )
+
+
+def _parse_host_list(raw: str) -> tuple[str, ...]:
+    """Comma-separated Host header values; blank (or unset) means the default list."""
+    hosts = tuple(part.strip() for part in raw.split(",") if part.strip())
+    return hosts or DEFAULT_HOSTED_ALLOWED_HOSTS
 
 
 def for_hosted_http(settings: Settings) -> Settings:

@@ -26,7 +26,13 @@ from urllib.parse import quote
 
 import httpx
 
-from adminkit_mcp.client import AdminKitClient, ApiRateLimited, ApiUnavailable, retry_after_seconds
+from adminkit_mcp.client import (
+    AdminKitClient,
+    ApiOutage,
+    ApiRateLimited,
+    ApiUnavailable,
+    retry_after_seconds,
+)
 from adminkit_mcp.envelope import ToolResponse, not_available_yet
 from adminkit_mcp.tools._common import (
     rate_limit_fix_hint,
@@ -53,6 +59,14 @@ async def explain_report(client: AdminKitClient, report_token: str) -> ToolRespo
         )
     try:
         report_resp = await client.call_api("GET", f"/v1/report/{quote(report_token, safe='')}")
+    except ApiOutage:
+        return ToolResponse(
+            tool=TOOL,
+            status="not_available",
+            result={"message": "The AdminKit report API could not be reached right now."},
+            fix_hint="This is a temporary outage, not a missing report; retry shortly.",
+            report_url=DEFAULT_PAGE,
+        )
     except ApiUnavailable:
         return ToolResponse(
             tool=TOOL,
@@ -77,6 +91,17 @@ async def explain_report(client: AdminKitClient, report_token: str) -> ToolRespo
 
     try:
         explain_resp = await client.call_api("POST", "/v1/ai/explain", json={"check_result": check_result})
+    except ApiOutage as exc:
+        # 502/503 carry documented meanings here (citation rejected / AI disabled).
+        if exc.response is not None:
+            return _map_explain_error(exc.response, report_url)
+        return ToolResponse(
+            tool=TOOL,
+            status="not_available",
+            result={"message": "AI explanation is not reachable on the public API right now."},
+            fix_hint="This is a temporary outage; retry shortly.",
+            report_url=report_url or DEFAULT_PAGE,
+        )
     except ApiUnavailable:
         return not_available_yet(
             TOOL,

@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
-from adminkit_mcp.probe.mcp_probe import McpProbeResult  # noqa: E402
+from adminkit_mcp.probe.mcp_probe import McpFinding, McpProbeResult  # noqa: E402
 from fakes.fake_mcp_server import FakeMcpConfig, _make_server  # noqa: E402
 
 ACTION_DIR = Path(__file__).resolve().parents[1]
@@ -369,6 +369,76 @@ def test_fast_fake_probe_is_not_affected_by_timeout() -> None:
     check(not timed_out and result.status == "ok", f"fast probe must pass through untouched, got {result}")
 
 
+def test_timeout_seconds_forwarded_as_probe_deadline() -> None:
+    """timeout-seconds above the probe's 20 s default must reach the probe as its own deadline,
+    a little under the outer bound so the probe reports the cut hop itself."""
+    seen: list[dict[str, Any]] = []
+
+    async def recording_probe(url: str, **kwargs: Any) -> McpProbeResult:
+        seen.append(kwargs)
+        return McpProbeResult(url=url, status="ok", summary="fine", score=100)
+
+    with _PatchedProbe(recording_probe):
+        result, timed_out = scan._run_bounded(
+            "https://fast.invalid/mcp", allow_private=False, timeout_seconds=45
+        )
+    check(not timed_out and result.status == "ok", f"unexpected result {result}")
+    check(len(seen) == 1, f"expected one probe call, got {seen}")
+    deadline = seen[0].get("deadline")
+    check(deadline is not None and 40 <= deadline < 45, f"expected deadline just under 45 s, got {deadline}")
+
+
+def test_partial_deadline_cut_fails_step() -> None:
+    """A probe result whose evidence shows its deadline cut a hop is a partial scan: it fails the
+    step as `error` even when the partial status was ok/warn and fail-on is none."""
+
+    async def partial_probe(url: str, **_kwargs: Any) -> McpProbeResult:
+        return McpProbeResult(
+            url=url,
+            status="warn",
+            summary="1 finding(s)",
+            score=80,
+            findings=[
+                McpFinding(
+                    id="mcp.no_tls",
+                    severity="medium",
+                    title="MCP endpoint is not served over TLS",
+                    detail="plain HTTP",
+                    fix_hint="Serve over HTTPS.",
+                )
+            ],
+            evidence={
+                "limits": [
+                    {"hop": "oauth-metadata", "limit": "deadline", "detail": "overall probe deadline reached"}
+                ]
+            },
+        )
+
+    with _PatchedProbe(partial_probe), tempfile.TemporaryDirectory() as tmp:
+        summary_path = Path(tmp) / "summary.md"
+        output_path = Path(tmp) / "output.txt"
+        saved = {k: os.environ.get(k) for k in ("GITHUB_STEP_SUMMARY", "GITHUB_OUTPUT")}
+        os.environ["GITHUB_STEP_SUMMARY"] = str(summary_path)
+        os.environ["GITHUB_OUTPUT"] = str(output_path)
+        try:
+            code, timed_out = scan.run(
+                ["--url", "https://partial.invalid/mcp", "--fail-on", "none", "--timeout-seconds", "30"]
+            )
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        summary = summary_path.read_text()
+        outputs = output_path.read_text()
+    check(not timed_out, "the outer bound did not fire; the probe's own deadline did")
+    check(code == 1, f"deadline-cut partial scan must fail even with fail-on=none, got {code}")
+    check("Status: **error**" in summary, f"expected error status, got: {summary}")
+    check("timed out after 30 s" in summary, f"expected a timeout message, got: {summary}")
+    check("score=\n" in outputs, f"a partial scan must not report a score: {outputs!r}")
+
+
 def test_timeout_against_hanging_local_server() -> None:
     """End to end via the real probe: a 127.0.0.1 socket that accepts connections (kernel backlog)
     but never answers. The probe's own per-request timeouts add up to more than 5 s, so the overall
@@ -398,6 +468,8 @@ def main() -> int:
     test_timeout_seconds_validation()
     test_timeout_with_sleeping_fake_probe()
     test_fast_fake_probe_is_not_affected_by_timeout()
+    test_timeout_seconds_forwarded_as_probe_deadline()
+    test_partial_deadline_cut_fails_step()
     test_timeout_against_hanging_local_server()
     print("all integrations/github-action tests passed")
     return 0

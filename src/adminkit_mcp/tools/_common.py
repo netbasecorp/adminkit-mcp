@@ -7,7 +7,7 @@ from typing import Any
 
 import httpx
 
-from adminkit_mcp.client import AdminKitClient, ApiRateLimited, ApiUnavailable
+from adminkit_mcp.client import AdminKitClient, ApiOutage, ApiRateLimited, ApiUnavailable
 from adminkit_mcp.envelope import ToolResponse, not_available_yet
 
 
@@ -47,7 +47,8 @@ async def run_check(
     options: dict[str, Any] | None = None,
     fallback_report_url: str | None = None,
 ) -> ToolResponse | None:
-    """POSTs `/v1/check/{kind}`. Returns None on 404/501 so the caller can fall back."""
+    """POSTs `/v1/check/{kind}`. Returns None on 404/501 or an outage (transport error, 5xx)
+    so the caller can fall back."""
     try:
         resp = await client.call_api(
             "POST", f"/v1/check/{kind}", json={"target": target, "options": options or {}}
@@ -147,6 +148,14 @@ async def call_tools_api(
     """
     try:
         resp = await client.call_api("GET", f"/v1/tools/{path}", params=params)
+    except ApiOutage:
+        return ToolResponse(
+            tool=tool,
+            status="not_available",
+            result={"message": f"/v1/tools/{path} could not be reached on the public API right now."},
+            fix_hint="This is a temporary outage; retry shortly or use the public tool page.",
+            report_url=report_url,
+        )
     except ApiUnavailable as exc:
         return not_available_yet(
             tool,

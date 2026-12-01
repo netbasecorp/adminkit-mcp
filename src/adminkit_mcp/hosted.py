@@ -13,6 +13,9 @@ Desktop, CI) does not:
   or (for tools that connect to the target) a name that does not resolve, is refused too;
 - rate-limit keys that group an IPv6 client by its /64, since one subscriber usually holds a
   whole /64 and could otherwise rotate source addresses to dodge the limit;
+- a DNS-rebinding Host allow-list for the public name (`hosted_transport_security`): FastMCP
+  auto-enables a loopback-only allow-list whenever its `host` is 127.0.0.1 (its default), which
+  would answer 421 to `Host: mcp.adminkit.net`, so hosted mode replaces it explicitly;
 - statelessness and the request-body size cap, both set on the FastMCP `Settings` object
   the SDK already understands (`stateless_http`, `max_request_body_size`) rather than
   reimplemented here.
@@ -24,6 +27,7 @@ import ipaddress
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -133,11 +137,33 @@ class ClientRateLimitMiddleware:
         await self._app(scope, receive, send)
 
 
+def hosted_transport_security(allowed_hosts: tuple[str, ...]) -> TransportSecuritySettings:
+    """DNS-rebinding settings for the public endpoint: only `allowed_hosts` may appear in the
+    Host header (421 otherwise), and a browser Origin must be http(s):// one of them (403
+    otherwise). The single entry `*` disables the check, for deployments behind a proxy that
+    rewrites Host. The endpoint is anonymous, stateless and read-only, so there is no session or
+    credential a rebinding page could ride; the allow-list just keeps it answering only under
+    names the operator chose."""
+    if allowed_hosts == ("*",):
+        return TransportSecuritySettings(enable_dns_rebinding_protection=False)
+    origins = [f"{scheme}://{host}" for host in allowed_hosts for scheme in ("http", "https")]
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=list(allowed_hosts),
+        allowed_origins=origins,
+    )
+
+
 def build_hosted_http_app(mcp: FastMCP[Any], *, settings: Settings) -> ASGIApp:
     """Returns the ASGI app to serve for `--http` (plan row A14): the FastMCP streamable-HTTP
-    app, forced stateless and body-size-capped, wrapped in per-client-IP rate limiting."""
+    app, forced stateless and body-size-capped, answering only the allowed Host names, wrapped
+    in per-client-IP rate limiting."""
     mcp.settings.stateless_http = True
     mcp.settings.max_request_body_size = settings.hosted_max_body_bytes
+    # `Settings.transport_security` exists (and is read by `streamable_http_app()`) in every
+    # SDK release this package allows (`mcp>=1.29,<2`), so assigning it here replaces the
+    # loopback-only list FastMCP's constructor installed for its default host 127.0.0.1.
+    mcp.settings.transport_security = hosted_transport_security(settings.hosted_allowed_hosts)
 
     app: Starlette = mcp.streamable_http_app()
     limiter = PerClientRateLimiter(
@@ -147,4 +173,9 @@ def build_hosted_http_app(mcp: FastMCP[Any], *, settings: Settings) -> ASGIApp:
     return ClientRateLimitMiddleware(app, limiter)
 
 
-__all__ = ["build_hosted_http_app", "client_rate_limit_key", "refuse_private_target"]
+__all__ = [
+    "build_hosted_http_app",
+    "client_rate_limit_key",
+    "hosted_transport_security",
+    "refuse_private_target",
+]

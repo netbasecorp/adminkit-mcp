@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import httpx
+import pytest
 
-from adminkit_mcp.client import AdminKitClient
+from adminkit_mcp.client import AdminKitClient, ApiRateLimited
 from adminkit_mcp.tools.check_domain import check_domain
 from fakes.fake_api import Handler, all_not_implemented_api, check_result_payload, json_handler, make_client
 
@@ -111,3 +112,71 @@ async def test_check_domain_fail_outranks_warn() -> None:
         await client.aclose()
     assert result.status == "fail"
     assert set(result.result["checks"].keys()) == {"whois", "tls", "http-headers"}
+
+
+async def test_check_domain_drops_sub_check_returning_500() -> None:
+    api = make_client(
+        {
+            ("POST", "/v1/check/whois"): json_handler(500, {"title": "Internal Server Error", "status": 500}),
+            ("POST", "/v1/check/tls"): json_handler(
+                200, check_result_payload(check="tls", target="example.com", status="ok")
+            ),
+            ("POST", "/v1/check/http-headers"): json_handler(
+                200, check_result_payload(check="http-headers", target="example.com", status="warn")
+            ),
+        },
+        base_url="https://api.adminkit.net",
+    )
+    site = all_not_implemented_api(base_url="https://adminkit.net")
+    client = AdminKitClient(api, site)
+    try:
+        result = await check_domain(client, "example.com")
+    finally:
+        await client.aclose()
+    assert result.status == "warn"
+    assert set(result.result["checks"].keys()) == {"tls", "http-headers"}
+
+
+async def test_check_domain_drops_sub_check_raising_unexpected_error() -> None:
+    """Any error in one sub-check (here a 400 and a non-JSON 200) drops only that sub-check."""
+
+    def not_json(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"<html>proxy error</html>")
+
+    api = make_client(
+        {
+            ("POST", "/v1/check/whois"): json_handler(400, {"title": "Bad Request", "status": 400}),
+            ("POST", "/v1/check/tls"): not_json,
+            ("POST", "/v1/check/http-headers"): json_handler(
+                200, check_result_payload(check="http-headers", target="example.com", status="ok")
+            ),
+        },
+        base_url="https://api.adminkit.net",
+    )
+    site = all_not_implemented_api(base_url="https://adminkit.net")
+    client = AdminKitClient(api, site)
+    try:
+        result = await check_domain(client, "example.com")
+    finally:
+        await client.aclose()
+    assert result.status == "ok"
+    assert set(result.result["checks"].keys()) == {"http-headers"}
+
+
+async def test_check_domain_all_rate_limited_surfaces_rate_limit() -> None:
+    limited = json_handler(429, {"title": "Too Many Requests", "status": 429})
+    api = make_client(
+        {
+            ("POST", "/v1/check/whois"): limited,
+            ("POST", "/v1/check/tls"): limited,
+            ("POST", "/v1/check/http-headers"): limited,
+        },
+        base_url="https://api.adminkit.net",
+    )
+    site = all_not_implemented_api(base_url="https://adminkit.net")
+    client = AdminKitClient(api, site)
+    try:
+        with pytest.raises(ApiRateLimited):
+            await check_domain(client, "example.com")
+    finally:
+        await client.aclose()
