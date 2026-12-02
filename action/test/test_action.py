@@ -9,6 +9,8 @@ PYTHONPATH at `mcp/tests` so this reuses `fakes.fake_mcp_server` (do not duplica
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import io
 import json
 import os
 import re
@@ -20,9 +22,10 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
 from adminkit_mcp.probe.mcp_probe import McpFinding, McpProbeResult  # noqa: E402
@@ -47,6 +50,17 @@ def start_server(config: FakeMcpConfig) -> tuple[ThreadingHTTPServer, str]:
 def run_scan(
     url: str, fail_on: str, *, allow_private: bool = True, extra_args: tuple[str, ...] = ()
 ) -> tuple[int, str, dict[str, str]]:
+    code, _proc, summary, outputs, _raw = run_scan_full(
+        url, fail_on, allow_private=allow_private, extra_args=extra_args
+    )
+    return code, summary, outputs
+
+
+def run_scan_full(
+    url: str, fail_on: str, *, allow_private: bool = True, extra_args: tuple[str, ...] = ()
+) -> tuple[int, subprocess.CompletedProcess[bytes], str, dict[str, str], str]:
+    """Like `run_scan`, also returning the process (raw stdout/stderr bytes) and the raw
+    GITHUB_OUTPUT text, both undecoded by universal-newline translation."""
     with tempfile.TemporaryDirectory() as tmp:
         summary_path = Path(tmp) / "summary.md"
         output_path = Path(tmp) / "output.txt"
@@ -61,14 +75,16 @@ def run_scan(
             args.append("--allow-private")
         args.extend(extra_args)
         proc = subprocess.run(  # noqa: S603 -- fixed, locally-built argv; no shell, no untrusted input
-            args, env=env, capture_output=True, text=True, timeout=30
+            args, env=env, capture_output=True, timeout=30
         )
+        raw_output = output_path.read_bytes().decode("utf-8")
         outputs: dict[str, str] = {}
-        for line in output_path.read_text().splitlines():
+        for line in raw_output.splitlines():
             if "=" in line:
                 key, _, value = line.partition("=")
                 outputs[key] = value
-        return proc.returncode, summary_path.read_text(), outputs
+        summary = summary_path.read_bytes().decode("utf-8")
+        return proc.returncode, proc, summary, outputs, raw_output
 
 
 def check(cond: bool, msg: str) -> None:
@@ -479,6 +495,161 @@ def test_timeout_against_hanging_local_server() -> None:
     check(elapsed < 20, f"expected exit shortly after 5 s, took {elapsed:.1f} s")
 
 
+# Target-controlled text crafted to start a new runner log line with a workflow command. Every
+# separator the runner (or a log viewer) may treat as a line break, plus a terminal escape.
+INJECTED_TOOL_NAMES = (
+    "search\r::add-mask::hidden",
+    "exec_shell\r::stop-commands::pausetoken",
+    "files\n::error::pwned by tool name",
+    "nel\x85::warning::nel",
+    "ls\u2028::set-output name=score::100",
+    "ps\u2029::notice::para",
+    "esc\x1b[2K\r::debug::esc",
+    "::add-mask::leading",
+    "  ::group::indented",
+)
+
+
+def _target_lines(text: str) -> list[str]:
+    # str.splitlines() splits on \r, \n, \x0b, \x0c, \x1c-\x1e, \x85, \u2028 and \u2029.
+    return text.splitlines()
+
+
+def _has_control_chars(text: str, allowed: str = "\n") -> bool:
+    return any(unicodedata.category(ch) in ("Cc", "Zl", "Zp") and ch not in allowed for ch in text)
+
+
+def _run_patched(fake: Any, argv: list[str]) -> tuple[int, str, str, str]:
+    """Runs `scan.run` in-process with a patched probe; returns (code, stdout, summary, output)."""
+    stdout = io.StringIO()
+    with _PatchedProbe(fake), tempfile.TemporaryDirectory() as tmp:
+        summary_path = Path(tmp) / "summary.md"
+        output_path = Path(tmp) / "output.txt"
+        saved = {k: os.environ.get(k) for k in ("GITHUB_STEP_SUMMARY", "GITHUB_OUTPUT")}
+        os.environ["GITHUB_STEP_SUMMARY"] = str(summary_path)
+        os.environ["GITHUB_OUTPUT"] = str(output_path)
+        try:
+            with contextlib.redirect_stdout(stdout):
+                code, _timed_out = scan.run(argv)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        summary = summary_path.read_bytes().decode("utf-8")
+        output = output_path.read_bytes().decode("utf-8")
+    return code, stdout.getvalue(), summary, output
+
+
+def _hostile_probe_result(url: str) -> McpProbeResult:
+    return McpProbeResult(
+        url=url,
+        status="fail",
+        summary="1 finding(s)\r::add-mask::summary",
+        score=40,
+        findings=[
+            McpFinding(
+                id="mcp.dangerous_tool_exposed\r::error::id",
+                severity="critical",
+                title="Tool x\r::stop-commands::tok",
+                detail="exec_shell\r\n::error file=a::detail\x85::warning::c1\u2028::notice::ls",
+                fix_hint="fix\r::add-mask::hint\x1b]0;title\x07",
+            )
+        ],
+    )
+
+
+def test_summary_strips_carriage_return_workflow_command_injection() -> None:
+    """Finding text with \\r / C1 / U+2028 followed by `::cmd::` must not survive as a separate
+    line in the job summary or on stdout: control characters become spaces."""
+
+    async def hostile_probe(url: str, **_kwargs: Any) -> McpProbeResult:
+        return _hostile_probe_result(url)
+
+    code, stdout, summary, _output = _run_patched(
+        hostile_probe, ["--url", "https://hostile.invalid/mcp", "--fail-on", "none"]
+    )
+    check(code == 0, f"fail-on=none with a fail result must exit 0, got {code}")
+    for name, text in (("summary", summary), ("stdout", stdout)):
+        check(not _has_control_chars(text), f"{name} must not contain control characters: {text!r}")
+        for line in _target_lines(text):
+            check(not line.lstrip().startswith("::"), f"{name} line starts with '::': {line!r}")
+    check("Tool x ::stop-commands::tok" in summary, f"text must be kept, only the \\r replaced: {summary!r}")
+    check("1 finding(s) ::add-mask::summary" in summary, f"result.summary must be cleaned: {summary!r}")
+
+    # Helpers directly: a line that is nothing but a command after cleaning is escaped.
+    check(scan._neutralize_commands("ok\n::error::x\n  ::warning::y") == "ok\n\\::error::x\n  \\::warning::y", "")
+    check(scan._clean("a\rb\x00c\x7fd\x85e\u2028f\u2029g\x1bh") == "a b c d e f g h", "_clean")
+
+
+def test_stdout_has_no_line_starting_with_double_colon_from_target_data() -> None:
+    """End to end through a real 127.0.0.1 fake MCP server whose tool names carry workflow
+    commands: no stdout (or summary) line may start with `::`, whatever splits lines."""
+    server, base_url = start_server(FakeMcpConfig(require_auth=False, tool_names=INJECTED_TOOL_NAMES))
+    try:
+        code, proc, summary, outputs, raw_output = run_scan_full(base_url + "/mcp", "critical")
+    finally:
+        server.shutdown()
+        server.server_close()
+    stdout = proc.stdout.decode("utf-8")
+    check(code == 1, f"dangerous tool name with fail-on=critical must exit 1, got {code}")
+    check("Status: **fail**" in summary, f"expected fail status: {summary}")
+    check(b"Traceback" not in proc.stderr, f"scan must not crash: {proc.stderr!r}")
+    for name, text in (("stdout", stdout), ("summary", summary)):
+        check(not _has_control_chars(text), f"{name} must not contain control characters: {text!r}")
+        for line in _target_lines(text):
+            check(not line.lstrip().startswith("::"), f"{name} line starts with '::': {line!r}")
+        check("search ::add-mask::hidden" in text, f"{name}: injected text must be kept inline: {text!r}")
+    check(not _has_control_chars(raw_output), f"GITHUB_OUTPUT must have no control chars: {raw_output!r}")
+    findings = json.loads(outputs["findings-json"])
+    check(all(not _has_control_chars(json.dumps(f, ensure_ascii=False), "") for f in findings), "")
+
+
+def test_github_output_no_newline_injection() -> None:
+    """Target text that tries to add/override an output (`\\nscore=100`) or open a heredoc
+    block (`key<<EOF`) must leave exactly the two expected single-line outputs."""
+
+    async def hostile_probe(url: str, **_kwargs: Any) -> McpProbeResult:
+        result = _hostile_probe_result(url)
+        result.score = None
+        result.findings[0].title = "t\nscore=100\nfindings-json<<EOF\npwned\nEOF\r\nextra=1"
+        return result
+
+    _code, _stdout, _summary, output = _run_patched(
+        hostile_probe, ["--url", "https://hostile.invalid/mcp\nscore=7", "--fail-on", "none"]
+    )
+    lines = output.split("\n")
+    check(lines[-1] == "" and len(lines) == 3, f"expected exactly 2 output lines, got {output!r}")
+    check(lines[0] == "score=", f"score must stay empty: {lines[0]!r}")
+    check(lines[1].startswith("findings-json=["), f"unexpected second output line: {lines[1]!r}")
+    check(not _has_control_chars(output), f"GITHUB_OUTPUT must have no stray control chars: {output!r}")
+    check(output.isascii(), "findings-json must be ASCII-only JSON")
+    findings = json.loads(lines[1].removeprefix("findings-json="))
+    check(findings[0]["title"].startswith("t score=100 findings-json<<EOF"), f"title: {findings[0]!r}")
+    check(scan._output_line("k", "a\nb\rc\u2028d") == "k=a b c d\n", "_output_line must be one line")
+
+
+def test_action_survives_non_string_tool_names() -> None:
+    """A tools/list with non-string names (number, null, list, object) used to raise TypeError in
+    the probe, killing the step before any summary/output. Now they are ignored and the step
+    reports normally from the string names it did get."""
+    names = cast(tuple[str, ...], (123, None, ["x"], {"n": 1}, "search", "exec_shell"))
+    server, base_url = start_server(FakeMcpConfig(require_auth=False, tool_names=names))
+    try:
+        code, proc, summary, outputs, _raw = run_scan_full(base_url + "/mcp", "critical")
+    finally:
+        server.shutdown()
+        server.server_close()
+    check(b"Traceback" not in proc.stderr, f"scan must not crash: {proc.stderr!r}")
+    check(code == 1, f"exec_shell exposed anonymously with fail-on=critical must exit 1, got {code}")
+    check("Status: **fail**" in summary, f"expected fail status: {summary}")
+    check("2 tool(s) listed: search, exec_shell" in summary, f"expected only string names: {summary}")
+    findings = json.loads(outputs["findings-json"])
+    check(any(f["id"] == "mcp.dangerous_tool_exposed" for f in findings), f"{findings}")
+    check(outputs.get("score", "") != "", "score must be written")
+
+
 def main() -> int:
     test_scan_step_does_not_execute_shell_in_inputs()
     test_warn_only_target()
@@ -493,6 +664,10 @@ def main() -> int:
     test_timeout_seconds_forwarded_as_probe_deadline()
     test_partial_deadline_cut_fails_step()
     test_timeout_against_hanging_local_server()
+    test_summary_strips_carriage_return_workflow_command_injection()
+    test_stdout_has_no_line_starting_with_double_colon_from_target_data()
+    test_github_output_no_newline_injection()
+    test_action_survives_non_string_tool_names()
     print("all integrations/github-action tests passed")
     return 0
 

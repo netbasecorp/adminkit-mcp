@@ -51,6 +51,10 @@ _DEFAULT_TIMEOUT = 8.0
 _DEFAULT_DEADLINE = 20.0
 # Backstop only: every hop is already bounded by the deadline itself.
 _DEADLINE_GRACE = 0.5
+# A probed server picks its own tools/list: keep at most this many names, each cut to this length,
+# so a hostile list cannot blow up the evidence, findings text or a CI job summary.
+MAX_TOOL_NAMES = 500
+MAX_TOOL_NAME_CHARS = 200
 
 _DANGEROUS_TOOL_NAME_RE = re.compile(
     r"(shell|exec|eval|subprocess|\bcmd\b|command|run_code|system|delete|rm_|file_write|"
@@ -483,7 +487,17 @@ def _tool_names(tools_result: dict[str, Any] | None) -> list[str] | None:
     if tools_result is None:
         return None
     tools = tools_result.get("tools", [])
-    return [t.get("name", "") for t in tools if isinstance(t, dict)] if isinstance(tools, list) else []
+    if not isinstance(tools, list):
+        return []
+    names: list[str] = []
+    for tool in tools:
+        if len(names) >= MAX_TOOL_NAMES:
+            break
+        # Non-string names (123, null, lists) are dropped: they would raise later in join/regex.
+        name = tool.get("name") if isinstance(tool, dict) else None
+        if isinstance(name, str):
+            names.append(name[:MAX_TOOL_NAME_CHARS])
+    return names
 
 
 def _origin(url: str) -> tuple[str, str, int | None]:

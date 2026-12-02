@@ -7,6 +7,13 @@ read-only probe shipped in `mcp/`, pinned to this action's own git ref), then
 formats the result as a GitHub Actions job summary + outputs and exits
 non-zero according to `--fail-on`.
 
+Everything the scanned server says (tool names end up in finding titles/details) is untrusted.
+The summary is printed to stdout, where the runner executes any line starting with `::` as a
+workflow command (`::add-mask::`, `::stop-commands::`, `::error::`...). So every text field is
+stripped of control characters (C0, DEL, C1 incl. NEL, U+2028/U+2029) before it is printed or
+written anywhere, a line that would still start with `::` is escaped, and each `GITHUB_OUTPUT`
+value is checked to be a single line.
+
 The whole probe runs under an overall `--timeout-seconds` bound (default 60, 5..600): a
 slow or hostile endpoint must not be able to hold a CI job until GitHub's 6 h job limit.
 The probe's own overall deadline is set just under that bound, so the probe normally stops
@@ -23,6 +30,7 @@ import asyncio
 import json
 import os
 import sys
+import unicodedata
 from dataclasses import replace
 
 from adminkit_mcp.probe.mcp_probe import McpProbeResult, probe_mcp_endpoint
@@ -78,20 +86,54 @@ def _should_fail(result: McpProbeResult, fail_on: str) -> bool:
     return result.status == "fail"  # "critical": any high/critical finding
 
 
+def _clean(text: object) -> str:
+    """Replaces every control / line-breaking character with a space, so target text can never
+    start a new log line (and with it a `::` workflow command) or smuggle terminal escapes."""
+    # Cc is exactly C0 (incl. \r, \n, ESC), DEL and C1 (incl. NEL); Zl/Zp are U+2028/U+2029.
+    return "".join(" " if unicodedata.category(ch) in ("Cc", "Zl", "Zp") else ch for ch in str(text))
+
+
+def _sanitize_result(result: McpProbeResult) -> McpProbeResult:
+    """Copy of `result` with every printed/output text field cleaned (see `_clean`)."""
+    return replace(
+        result,
+        url=_clean(result.url),
+        summary=_clean(result.summary),
+        findings=[
+            replace(
+                f,
+                id=_clean(f.id),
+                title=_clean(f.title),
+                detail=_clean(f.detail),
+                fix_hint=_clean(f.fix_hint),
+            )
+            for f in result.findings
+        ],
+    )
+
+
+def _neutralize_commands(text: str) -> str:
+    """Escapes any line that would start (after whitespace) with `::`, the runner's command prefix."""
+    return "\n".join(
+        line.replace("::", "\\::", 1) if line.lstrip().startswith("::") else line
+        for line in text.split("\n")
+    )
+
+
 def _md_escape(text: str) -> str:
-    return text.replace("|", "\\|").replace("\n", " ")
+    return _clean(text).replace("|", "\\|")
 
 
 def _summary_markdown(result: McpProbeResult, *, api_key_configured: bool) -> str:
     lines = [
         "## AdminKit MCP scan",
         "",
-        f"- URL: `{result.url}`",
-        f"- Status: **{result.status}**",
+        f"- URL: `{_clean(result.url).replace('`', '%60')}`",
+        f"- Status: **{_clean(result.status)}**",
         f"- Score: {result.score if result.score is not None else 'n/a'}",
         f"- AdminKit API key configured: {api_key_configured} "
         "(reserved for future dashboard submission; not used by this scan)",
-        f"- {result.summary}",
+        f"- {_clean(result.summary)}",
         "",
     ]
     if result.findings:
@@ -99,19 +141,25 @@ def _summary_markdown(result: McpProbeResult, *, api_key_configured: bool) -> st
         lines.append("| --- | --- | --- | --- |")
         for finding in result.findings:
             lines.append(
-                f"| {_md_escape(finding.title)} | {finding.severity} "
+                f"| {_md_escape(finding.title)} | {_md_escape(finding.severity)} "
                 f"| {_md_escape(finding.detail)} | {_md_escape(finding.fix_hint)} |"
             )
     else:
         lines.append("No findings.")
-    return "\n".join(lines) + "\n"
+    return _neutralize_commands("\n".join(lines)) + "\n"
 
 
 def _write_github_output(path: str, result: McpProbeResult, findings_json: str) -> None:
     score = "" if result.score is None else str(result.score)
     with open(path, "a", encoding="utf-8") as fh:
-        fh.write(f"score={score}\n")
-        fh.write(f"findings-json={findings_json}\n")
+        fh.write(_output_line("score", score))
+        fh.write(_output_line("findings-json", findings_json))
+
+
+def _output_line(key: str, value: str) -> str:
+    """One `key=value` line for GITHUB_OUTPUT. A value with a line break could add or override
+    outputs (or open a `key<<DELIMITER` block), so any that slips through is replaced."""
+    return f"{key}={_clean(value)}\n"
 
 
 def _timed_out_message(timeout_seconds: float) -> str:
@@ -174,7 +222,9 @@ def run(argv: list[str] | None = None) -> tuple[int, bool]:
         args.url, allow_private=args.allow_private, timeout_seconds=args.timeout_seconds
     )
 
-    findings_json = json.dumps([f.to_dict() for f in result.findings])
+    result = _sanitize_result(result)
+    # ensure_ascii: the JSON stays plain ASCII on one line, whatever the target sent.
+    findings_json = json.dumps([f.to_dict() for f in result.findings], ensure_ascii=True)
     summary = _summary_markdown(result, api_key_configured=bool(os.environ.get("ADMINKIT_API_KEY")))
     print(summary)  # noqa: T201 -- also visible as plain step output, not just the job summary
 
