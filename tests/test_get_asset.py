@@ -71,6 +71,27 @@ async def test_bad_asset_id_is_rejected_without_http(bad_id: str) -> None:
     assert "No request was sent" in out["result"]["message"]
 
 
+async def test_65_char_asset_id_is_rejected_without_http() -> None:
+    """OpenAPI caps the `asset_id` path parameter at maxLength 64: a longer id is refused locally."""
+    calls: list[str] = []
+    out = await _run(_client(calls, json_handler(200, asset_payload())), "a" * 65)
+    assert calls == []
+    assert out["status"] == "error"
+    assert "at most 64 characters" in out["result"]["message"]
+    assert "No request was sent" in out["result"]["message"]
+
+
+async def test_64_char_asset_id_is_sent() -> None:
+    asset_id = "ast_" + "A" * 60
+    calls: list[str] = []
+    out = await _run(
+        _client(calls, json_handler(200, asset_payload(asset_id=asset_id)), path=f"/v1/assets/{asset_id}"),
+        asset_id,
+    )
+    assert len(calls) == 1
+    assert out["status"] == "ok"
+
+
 async def test_bad_asset_id_without_key_also_sends_nothing() -> None:
     calls: list[str] = []
     out = await _run(_client(calls, json_handler(200, asset_payload()), headers=None), "../x")

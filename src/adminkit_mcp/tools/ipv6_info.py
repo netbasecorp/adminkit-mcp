@@ -13,7 +13,7 @@ from adminkit_mcp.envelope import ToolResponse
 from adminkit_mcp.tools._common import call_tools_api, invalid_input, validate_text_input
 
 TOOL = "ipv6_info"
-IPV6_INFO_PAGE = "https://adminkit.net/tools/"
+IPV6_INFO_PAGE = "https://adminkit.net/tools/ipv6-info/"
 MAX_IP_LENGTH = 64
 
 

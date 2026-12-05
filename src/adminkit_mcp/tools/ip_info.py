@@ -13,7 +13,7 @@ from adminkit_mcp.envelope import ToolResponse
 from adminkit_mcp.tools._common import call_tools_api, invalid_input, validate_text_input
 
 TOOL = "ip_info"
-IP_INFO_PAGE = "https://adminkit.net/tools/"
+IP_INFO_PAGE = "https://adminkit.net/tools/ip-info/"
 MAX_IP_LENGTH = 64
 
 

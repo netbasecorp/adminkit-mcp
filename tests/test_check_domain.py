@@ -180,3 +180,38 @@ async def test_check_domain_all_rate_limited_surfaces_rate_limit() -> None:
             await check_domain(client, "example.com")
     finally:
         await client.aclose()
+
+
+def _domain_api(statuses: dict[str, str]) -> AdminKitClient:
+    api = make_client(
+        {
+            ("POST", f"/v1/check/{kind}"): json_handler(
+                200, check_result_payload(check=kind, target="example.com", status=status)
+            )
+            for kind, status in statuses.items()
+        },
+        base_url="https://api.adminkit.net",
+    )
+    return AdminKitClient(api, all_not_implemented_api(base_url="https://adminkit.net"))
+
+
+@pytest.mark.parametrize(
+    ("statuses", "expected"),
+    [
+        ({"whois": "ok", "tls": "error", "http-headers": "error"}, "error"),
+        ({"whois": "ok", "tls": "skipped", "http-headers": "ok"}, "error"),
+        ({"whois": "ok", "tls": "error", "http-headers": "warn"}, "warn"),
+        ({"whois": "fail", "tls": "error", "http-headers": "warn"}, "fail"),
+        ({"whois": "ok", "tls": "ok", "http-headers": "ok"}, "ok"),
+    ],
+)
+async def test_check_domain_error_sub_check_is_never_rolled_up_to_ok(
+    statuses: dict[str, str], expected: str
+) -> None:
+    client = _domain_api(statuses)
+    try:
+        result = await check_domain(client, "example.com")
+    finally:
+        await client.aclose()
+    assert result.status == expected
+    assert {k: v["status"] for k, v in result.result["checks"].items()} == statuses

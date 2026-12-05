@@ -34,7 +34,7 @@ from adminkit_mcp.tools._assets import (
 from adminkit_mcp.tools._common import validate_path_segment
 
 TOOL = "get_asset"
-MAX_ASSET_ID_LENGTH = 128
+MAX_ASSET_ID_LENGTH = 64  # OpenAPI `asset_id` maxLength (GET /v1/assets/{asset_id})
 
 
 def validate_asset_id(asset_id: str) -> str | None:

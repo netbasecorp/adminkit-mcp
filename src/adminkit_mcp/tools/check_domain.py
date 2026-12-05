@@ -53,8 +53,7 @@ async def check_domain(client: AdminKitClient, domain: str) -> ToolResponse:
             report_url=WHOIS_PAGE,
         )
 
-    statuses = [r["status"] for r in available.values()]
-    overall: ToolStatus = "fail" if "fail" in statuses else "warn" if "warn" in statuses else "ok"
+    overall = _overall_status([r["status"] for r in available.values()])
     return ToolResponse(
         tool=TOOL,
         status=overall,
@@ -62,6 +61,18 @@ async def check_domain(client: AdminKitClient, domain: str) -> ToolResponse:
         evidence={kind: r.get("evidence", {}) for kind, r in available.items()},
         report_url=WHOIS_PAGE,
     )
+
+
+def _overall_status(statuses: list[str]) -> ToolStatus:
+    """fail > warn > error > ok: a sub-check that errored, was skipped or answered an unknown
+    status means the overview is incomplete, so it is never rolled up to ok."""
+    if "fail" in statuses:
+        return "fail"
+    if "warn" in statuses:
+        return "warn"
+    if any(s != "ok" for s in statuses):
+        return "error"
+    return "ok"
 
 
 async def _run_sub_check(client: AdminKitClient, domain: str, kind: str) -> dict[str, Any] | None:

@@ -56,6 +56,12 @@ _DEADLINE_GRACE = 0.5
 MAX_TOOL_NAMES = 500
 MAX_TOOL_NAME_CHARS = 200
 
+# A JSON-RPC error message that clearly says the request lacked or had bad credentials.
+_AUTH_ERROR_RE = re.compile(
+    r"(unauthori[sz]ed|unauthenticated|not authenticated|authentication|authori[sz]ation|"
+    r"forbidden|credential|access token|api[ _-]?key|bearer|login required)",
+    re.IGNORECASE,
+)
 _DANGEROUS_TOOL_NAME_RE = re.compile(
     r"(shell|exec|eval|subprocess|\bcmd\b|command|run_code|system|delete|rm_|file_write|"
     r"write_file|http_fetch|fetch_url|curl|wget)",
@@ -183,6 +189,30 @@ def _jsonrpc_request(id_: int, method: str, params: dict[str, Any]) -> bytes:
     return json.dumps({"jsonrpc": "2.0", "id": id_, "method": method, "params": params}).encode()
 
 
+def _is_response_to(data: Any, id_: int) -> bool:
+    """A JSON-RPC response (not a notification/request) to request `id_`."""
+    return (
+        isinstance(data, dict)
+        and "method" not in data
+        and ("result" in data or "error" in data)
+        and type(data.get("id")) is int
+        and data["id"] == id_
+    )
+
+
+def _jsonrpc_error(data: Any) -> dict[str, Any] | None:
+    """`{"code", "message"}` of a JSON-RPC error response, or None (message cut to 200 chars)."""
+    if not isinstance(data, dict) or not isinstance(data.get("error"), dict):
+        return None
+    err = data["error"]
+    code = err.get("code")
+    message = err.get("message")
+    return {
+        "code": code if type(code) is int else None,
+        "message": message[:200] if isinstance(message, str) else None,
+    }
+
+
 def _extract_jsonrpc_result(data: Any) -> dict[str, Any] | None:
     if not isinstance(data, dict):
         return None
@@ -261,21 +291,25 @@ async def _probe(url: str, ctx: _ProbeContext) -> McpProbeResult:
     evidence: dict[str, Any] = {"tls": is_tls, "transport": None}
     findings: list[McpFinding] = []
 
-    streamable = await _probe_streamable_http(url, ctx)
-    if streamable is None:
+    transport = "streamable-http"
+    tr = await _probe_streamable_http(url, ctx)
+    if tr is None or (tr.incomplete is not None and tr.jsonrpc_error is None):
+        # Not streamable HTTP here, or an unexpected HTTP status to its `initialize`: a
+        # legacy-SSE-only server may still answer on /sse.
         legacy = await _probe_legacy_sse(url, ctx)
-        if legacy is None:
-            ctx.add_to(evidence)
-            if ctx.deadline_hit:
-                summary = _deadline_detail(ctx.deadline) + " before the MCP endpoint answered"
-            else:
-                summary = "could not reach MCP endpoint via streamable HTTP or legacy SSE"
-            return _error(url, summary, evidence)
-        evidence["transport"] = "legacy-sse"
-        _apply_transport_result(legacy, evidence, findings)
-    else:
-        evidence["transport"] = "streamable-http"
-        _apply_transport_result(streamable, evidence, findings)
+        if legacy is not None:
+            tr, transport = legacy, "legacy-sse"
+    if tr is None:
+        ctx.add_to(evidence)
+        if ctx.deadline_hit:
+            summary = _deadline_detail(ctx.deadline) + " before the MCP endpoint answered"
+        else:
+            summary = "could not reach MCP endpoint via streamable HTTP or legacy SSE"
+        return _error(url, summary, evidence)
+    evidence["transport"] = transport
+    if tr.incomplete is not None:
+        return _incomplete(url, tr, evidence, ctx)
+    _apply_transport_result(tr, evidence, findings)
 
     if not is_tls:
         findings.append(
@@ -302,6 +336,17 @@ async def _probe(url: str, ctx: _ProbeContext) -> McpProbeResult:
     )
 
 
+def _incomplete(
+    url: str, tr: _TransportResult, evidence: dict[str, Any], ctx: _ProbeContext
+) -> McpProbeResult:
+    """An `error` result for a server that answered without showing whether auth is enforced."""
+    evidence["initialize_status"] = tr.init_status
+    if tr.jsonrpc_error is not None:
+        evidence["initialize_jsonrpc_error"] = tr.jsonrpc_error
+    ctx.add_to(evidence)
+    return _error(url, f"could not complete the MCP probe: {tr.incomplete}", evidence)
+
+
 @dataclass
 class _TransportResult:
     auth_required: bool
@@ -311,6 +356,10 @@ class _TransportResult:
     negotiated_protocol_version: str | None = None
     tool_names: list[str] | None = None
     tools_list_status: int | None = None
+    # Set when the server answered but the probe could not tell whether it enforces auth
+    # (5xx/unexpected status, or a non-auth JSON-RPC error to `initialize`): an error result.
+    incomplete: str | None = None
+    jsonrpc_error: dict[str, Any] | None = None
 
 
 def _apply_transport_result(
@@ -318,6 +367,8 @@ def _apply_transport_result(
 ) -> None:
     evidence["initialize_status"] = tr.init_status
     evidence["auth_required"] = tr.auth_required
+    if tr.jsonrpc_error is not None:
+        evidence["initialize_jsonrpc_error"] = tr.jsonrpc_error
     if tr.www_authenticate:
         evidence["www_authenticate"] = tr.www_authenticate
     if tr.server_info is not None:
@@ -367,7 +418,7 @@ def _apply_transport_result(
 class _Reply:
     status_code: int
     headers: httpx.Headers
-    data: Any = None  # parsed JSON body (or first SSE event), None if absent/unparseable/capped
+    data: Any = None  # parsed JSON body (or the matching SSE response), None if absent/unparseable/capped
 
 
 async def _request(
@@ -379,10 +430,15 @@ async def _request(
     headers: dict[str, str],
     content: bytes | None = None,
     read_body: bool = True,
+    expect_id: int | None = None,
 ) -> _Reply:
     """One request with a capped, streamed body read (only for 200 replies). Raises httpx errors."""
     async with ctx.client.stream(method, url, headers=headers, content=content, timeout=ctx.timeout) as resp:
-        data = await _read_json_body(ctx, hop, resp) if read_body and resp.status_code == 200 else None
+        data = (
+            await _read_json_body(ctx, hop, resp, expect_id=expect_id)
+            if read_body and resp.status_code == 200
+            else None
+        )
         return _Reply(resp.status_code, resp.headers, data)
 
 
@@ -394,20 +450,30 @@ async def _fetch(
     *,
     headers: dict[str, str],
     content: bytes | None = None,
+    expect_id: int | None = None,
 ) -> _Reply | None:
     """`_request` bounded by the deadline; None on a transport error or when cut/skipped."""
 
     async def run() -> _Reply | None:
         try:
-            return await _request(ctx, hop, method, url, headers=headers, content=content)
+            return await _request(
+                ctx, hop, method, url, headers=headers, content=content, expect_id=expect_id
+            )
         except httpx.HTTPError:
             return None
 
     return await _bounded(ctx, hop, run)
 
 
-async def _read_json_body(ctx: _ProbeContext, hop: str, resp: httpx.Response) -> Any:
-    """JSON from a body, or from the first event of an SSE body; stops reading at the caps."""
+async def _read_json_body(
+    ctx: _ProbeContext, hop: str, resp: httpx.Response, *, expect_id: int | None = None
+) -> Any:
+    """JSON from a body, or from an SSE body; stops reading at the caps.
+
+    For SSE with `expect_id`, events are read until the JSON-RPC response (`result` or
+    `error`) whose `id` equals `expect_id`: a priming event (`id:` with empty `data:`, MCP
+    2025-11-25), server notifications/requests and responses to other ids are skipped.
+    Without `expect_id` the first event with parseable JSON is returned."""
     limits = ctx.limits
     try:
         if "text/event-stream" in resp.headers.get("content-type", ""):
@@ -419,7 +485,14 @@ async def _read_json_body(ctx: _ProbeContext, hop: str, resp: httpx.Response) ->
             events = iter_sse_events(lines, max_event_bytes=limits.max_sse_event_bytes)
             try:
                 async for ev in events:
-                    return json.loads(ev.data)
+                    if not ev.data.strip():
+                        continue
+                    try:
+                        data = json.loads(ev.data)
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        continue
+                    if expect_id is None or _is_response_to(data, expect_id):
+                        return data
             finally:
                 await events.aclose()
             return None
@@ -445,6 +518,7 @@ async def _probe_streamable_http(url: str, ctx: _ProbeContext) -> _TransportResu
         url,
         headers=headers,
         content=_jsonrpc_request(1, "initialize", _INITIALIZE_PARAMS),
+        expect_id=1,
     )
     if resp is None:
         return None
@@ -458,7 +532,28 @@ async def _probe_streamable_http(url: str, ctx: _ProbeContext) -> _TransportResu
     if resp.status_code in (404, 405, 406):
         return None  # this origin does not speak streamable HTTP at this path
     if resp.status_code != 200:
-        return _TransportResult(auth_required=True, init_status=resp.status_code)
+        return _TransportResult(
+            auth_required=False,
+            init_status=resp.status_code,
+            incomplete=f"`initialize` returned HTTP {resp.status_code}",
+        )
+    error = _jsonrpc_error(resp.data)
+    if error is not None:
+        # A JSON-RPC error is not anonymous access: either the server enforces auth inside
+        # JSON-RPC, or it failed and the probe cannot tell.
+        if _is_auth_error(error):
+            return _TransportResult(
+                auth_required=True,
+                init_status=resp.status_code,
+                www_authenticate=resp.headers.get("www-authenticate"),
+                jsonrpc_error=error,
+            )
+        detail = f"`initialize` returned JSON-RPC error {error['code']}"
+        if error["message"]:
+            detail += f": {error['message']}"
+        return _TransportResult(
+            auth_required=False, init_status=resp.status_code, incomplete=detail, jsonrpc_error=error
+        )
 
     result = _extract_jsonrpc_result(resp.data)
     session_id = resp.headers.get("mcp-session-id")
@@ -467,7 +562,13 @@ async def _probe_streamable_http(url: str, ctx: _ProbeContext) -> _TransportResu
     if session_id:
         tools_headers["Mcp-Session-Id"] = session_id
     tools_resp = await _fetch(
-        ctx, "tools_list", "POST", url, headers=tools_headers, content=_jsonrpc_request(2, "tools/list", {})
+        ctx,
+        "tools_list",
+        "POST",
+        url,
+        headers=tools_headers,
+        content=_jsonrpc_request(2, "tools/list", {}),
+        expect_id=2,
     )
     tools_status = tools_resp.status_code if tools_resp is not None else None
     if tools_resp is not None and tools_resp.status_code == 200:
@@ -481,6 +582,11 @@ async def _probe_streamable_http(url: str, ctx: _ProbeContext) -> _TransportResu
         tool_names=tool_names,
         tools_list_status=tools_status,
     )
+
+
+def _is_auth_error(error: dict[str, Any]) -> bool:
+    """Whether a JSON-RPC error to `initialize` clearly says credentials are missing/refused."""
+    return bool(_AUTH_ERROR_RE.search(error.get("message") or ""))
 
 
 def _tool_names(tools_result: dict[str, Any] | None) -> list[str] | None:
@@ -606,6 +712,12 @@ async def _legacy_session(url: str, ctx: _ProbeContext, progress: _LegacyProgres
                 auth_required=True,
                 init_status=init_resp.status_code,
                 www_authenticate=init_resp.headers.get("www-authenticate"),
+            )
+        if init_resp.status_code >= 400:
+            return _TransportResult(
+                auth_required=False,
+                init_status=init_resp.status_code,
+                incomplete=f"legacy SSE `initialize` returned HTTP {init_resp.status_code}",
             )
         result = progress.result = _TransportResult(auth_required=False, init_status=init_resp.status_code)
 
