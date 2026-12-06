@@ -109,7 +109,12 @@ def _parse_ip(host: str) -> IPAddress | None:
 
 async def _resolve(host: str) -> list[str]:
     loop = asyncio.get_running_loop()
-    infos = await loop.getaddrinfo(host, None)
+    try:
+        infos = await loop.getaddrinfo(host, None)
+    except UnicodeError as exc:
+        # The IDNA codec getaddrinfo encodes `host` with rejects empty or over-long labels
+        # ("a..b") before any lookup; that is an unresolvable name, like any other OSError.
+        raise OSError(f"invalid hostname {host!r}: {exc}") from exc
     return list(dict.fromkeys(str(info[4][0]) for info in infos))
 
 
@@ -217,6 +222,15 @@ def probe_url_problem(url: str) -> str | None:
         return f"scheme must be http or https, got {scheme or 'none'!r}"
     if not host:
         return "no host"
+    try:
+        httpx.URL(url)  # rejects what httpx would refuse to request, e.g. control characters
+    except httpx.InvalidURL as exc:
+        return str(exc)
+    if _parse_ip(host) is None:
+        try:
+            host.encode("idna")
+        except UnicodeError as exc:
+            return f"invalid hostname {host!r}: {exc}"
     return None
 
 

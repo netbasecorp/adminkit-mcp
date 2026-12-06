@@ -214,10 +214,18 @@ class AdminKitClient:
         return response
 
     async def call_site(self, path: str, params: dict[str, Any] | None = None) -> httpx.Response:
-        """Call the fallback live site function (`https://adminkit.net/api/...`)."""
+        """Call the fallback live site function (`https://adminkit.net/api/...`). Raises
+        `ApiOutage` on a transport error or a 5xx (as `call_api` does), so a tool whose API call
+        already failed can report "could not be reached" instead of a raw httpx error, and
+        `ApiRateLimited` on 429."""
         await self._rate_limiter.acquire()
-        response = await self._site_client.get(path, params=params)
+        try:
+            response = await self._site_client.get(path, params=params)
+        except httpx.TransportError as exc:
+            raise ApiOutage(0, type(exc).__name__) from exc
         if response.status_code == 429:
             raise ApiRateLimited(response)
+        if response.status_code >= 500:
+            raise ApiOutage(response.status_code, response.text[:200], response=response)
         response.raise_for_status()
         return response

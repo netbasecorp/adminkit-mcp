@@ -7,6 +7,9 @@ import httpx
 import pytest
 
 from adminkit_mcp.client import AdminKitClient, ApiOutage, ApiRateLimited, ApiUnavailable
+from adminkit_mcp.tools.check_ip import check_ip
+from adminkit_mcp.tools.check_mail_auth import check_mail_auth
+from adminkit_mcp.tools.dns_lookup import dns_lookup
 from adminkit_mcp.tools.explain_report import explain_report
 from adminkit_mcp.tools.list_assets import list_assets
 from adminkit_mcp.tools.subnet_calc import subnet_calc
@@ -112,3 +115,63 @@ async def test_offline_and_account_tools_answer_not_available_on_outage() -> Non
     assert subnet.status == "not_available"
     assert "could not be reached" in subnet.result["message"]
     assert assets.status == "not_available"
+
+
+def _refusing(base_url: str) -> httpx.AsyncClient:
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused (mocked)", request=request)
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(refuse), base_url=base_url)
+
+
+def _always(status: int, base_url: str) -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(status, text="upstream down")),
+        base_url=base_url,
+    )
+
+
+@pytest.mark.parametrize("site_status", [None, 500, 503])
+async def test_call_site_maps_transport_error_and_5xx_to_outage(site_status: int | None) -> None:
+    site = (
+        _refusing("https://adminkit.net")
+        if site_status is None
+        else _always(site_status, "https://adminkit.net")
+    )
+    client = AdminKitClient(all_not_implemented_api(), site)
+    try:
+        with pytest.raises(ApiOutage) as info:
+            await client.call_site("/api/ip")
+    finally:
+        await client.aclose()
+    assert info.value.status_code == (site_status or 0)
+
+
+@pytest.mark.parametrize("api_down", ["refused", "5xx"])
+@pytest.mark.parametrize("site_down", ["refused", "5xx"])
+@pytest.mark.parametrize("tool", ["check_ip", "dns_lookup", "check_mail_auth"])
+async def test_site_fallback_outage_returns_not_available(tool: str, api_down: str, site_down: str) -> None:
+    """API down AND site down: each fallback tool answers the documented "could not be reached"
+    result instead of raising a raw httpx error."""
+    api = (
+        _refusing("https://api.adminkit.net")
+        if api_down == "refused"
+        else _always(503, "https://api.adminkit.net")
+    )
+    site = (
+        _refusing("https://adminkit.net") if site_down == "refused" else _always(502, "https://adminkit.net")
+    )
+    client = AdminKitClient(api, site)
+    try:
+        if tool == "check_ip":
+            result = await check_ip(client)
+        elif tool == "dns_lookup":
+            result = await dns_lookup(client, "example.com", "A")
+        else:
+            result = await check_mail_auth(client, "example.com")
+    finally:
+        await client.aclose()
+    assert result.tool == tool
+    assert result.status == "not_available"
+    assert "could not be reached" in result.result["message"]
+    assert result.report_url is not None

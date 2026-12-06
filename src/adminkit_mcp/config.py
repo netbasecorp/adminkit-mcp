@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, replace
 
+from adminkit_mcp.client_ip import IPNetwork, parse_trusted_proxies
+
 DEFAULT_API_BASE = "https://api.adminkit.net"
 DEFAULT_SITE_BASE = "https://adminkit.net"
 DEFAULT_TIMEOUT_SECONDS = 10.0
@@ -46,6 +48,10 @@ class Settings:
     hosted_rate_limit_burst: float = DEFAULT_HOSTED_RATE_LIMIT_BURST
     hosted_max_body_bytes: int = DEFAULT_HOSTED_MAX_BODY_BYTES
     hosted_allowed_hosts: tuple[str, ...] = DEFAULT_HOSTED_ALLOWED_HOSTS
+    # TCP peers whose CF-Connecting-IP / X-Forwarded-For are believed when keying the hosted
+    # rate limit (`client_ip.ClientIpPolicy`); from the comma-separated CIDR list
+    # ADMINKIT_MCP_TRUSTED_PROXIES. Empty (the default) = trust no proxy, key on the peer.
+    hosted_trusted_proxies: tuple[IPNetwork, ...] = ()
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -71,6 +77,7 @@ class Settings:
                 os.environ.get("ADMINKIT_MCP_HOSTED_MAX_BODY_BYTES", DEFAULT_HOSTED_MAX_BODY_BYTES)
             ),
             hosted_allowed_hosts=_parse_host_list(os.environ.get("ADMINKIT_MCP_ALLOWED_HOSTS", "")),
+            hosted_trusted_proxies=parse_trusted_proxies(os.environ.get("ADMINKIT_MCP_TRUSTED_PROXIES", "")),
         )
 
 

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from adminkit_mcp.client import AdminKitClient, ApiUnavailable
+from adminkit_mcp.client import AdminKitClient, ApiOutage, ApiUnavailable
 from adminkit_mcp.envelope import ToolResponse
-from adminkit_mcp.tools._common import map_check_result
+from adminkit_mcp.tools._common import map_check_result, outage_response
 
 TOOL = "dns_lookup"
 DNS_LOOKUP_PAGE = "https://adminkit.net/tools/dns-lookup/"
@@ -35,7 +35,10 @@ async def dns_lookup(client: AdminKitClient, name: str, type: str = "A") -> Tool
 
 
 async def _from_site(client: AdminKitClient, name: str, record_type: str) -> ToolResponse:
-    resp = await client.call_site("/api/dns", params={"name": name, "type": record_type})
+    try:
+        resp = await client.call_site("/api/dns", params={"name": name, "type": record_type})
+    except ApiOutage:
+        return outage_response(TOOL, what="DNS lookup", report_url=DNS_LOOKUP_PAGE)
     payload = resp.json()
     status = payload.get("status")
     answers = payload.get("answers", [])

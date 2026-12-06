@@ -11,6 +11,10 @@ Desktop, CI) does not:
   internal network. The argument is normalised first (whitespace, trailing dots, scheme, port,
   path, IPv6 brackets) and the check fails closed: an argument that does not parse to a host,
   or (for tools that connect to the target) a name that does not resolve, is refused too;
+- a client IP taken from `CF-Connecting-IP` / `X-Forwarded-For` only when the TCP peer is a
+  configured trusted proxy (`ADMINKIT_MCP_TRUSTED_PROXIES`, see `client_ip.py`): behind
+  cloudflared + Docker's port publish every caller's peer is the bridge gateway, which would
+  otherwise put the whole internet in one bucket;
 - rate-limit keys that group an IPv6 client by its /64, since one subscriber usually holds a
   whole /64 and could otherwise rotate source addresses to dodge the limit;
 - a DNS-rebinding Host allow-list for the public name (`hosted_transport_security`): FastMCP
@@ -32,12 +36,11 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from adminkit_mcp.client_ip import ClientIpPolicy
 from adminkit_mcp.config import Settings
 from adminkit_mcp.envelope import ToolResponse
 from adminkit_mcp.probe.targets import classify_hosted_target
 from adminkit_mcp.ratelimit import PerClientRateLimiter
-
-UNKNOWN_CLIENT = "unknown"
 
 
 async def refuse_private_target(
@@ -100,9 +103,19 @@ def client_rate_limit_key(client_ip: str) -> str:
     return str(ip)
 
 
-def _client_ip(scope: Scope) -> str:
+def scope_client_ip(scope: Scope, policy: ClientIpPolicy) -> str:
+    """The request's client IP under `policy`: the TCP peer, or (only when that peer is a
+    trusted proxy) the address it forwarded in `CF-Connecting-IP` / `X-Forwarded-For`."""
     client = scope.get("client")
-    return client[0] if client else UNKNOWN_CLIENT
+    peer = client[0] if client else None
+    cf_connecting_ip: str | None = None
+    forwarded_for: list[str] = []
+    for name, value in scope.get("headers", ()):
+        if name == b"cf-connecting-ip" and cf_connecting_ip is None:
+            cf_connecting_ip = value.decode("latin-1")
+        elif name == b"x-forwarded-for":
+            forwarded_for.append(value.decode("latin-1"))
+    return policy.resolve(peer, cf_connecting_ip, forwarded_for)
 
 
 class ClientRateLimitMiddleware:
@@ -110,17 +123,21 @@ class ClientRateLimitMiddleware:
     `client_rate_limit_key`) exceeds `limiter`'s budget (with a
     `Retry-After` header in whole seconds, >= 1, from that client's token bucket), without
     touching the request body (so it never interferes with the size-cap middleware the MCP
-    SDK already wires in via `max_request_body_size`)."""
+    SDK already wires in via `max_request_body_size`). The client is identified by
+    `scope_client_ip` under `policy` (default: the TCP peer, no forwarding header trusted)."""
 
-    def __init__(self, app: ASGIApp, limiter: PerClientRateLimiter) -> None:
+    def __init__(
+        self, app: ASGIApp, limiter: PerClientRateLimiter, policy: ClientIpPolicy | None = None
+    ) -> None:
         self._app = app
         self._limiter = limiter
+        self._policy = policy or ClientIpPolicy()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self._app(scope, receive, send)
             return
-        client_key = client_rate_limit_key(_client_ip(scope))
+        client_key = client_rate_limit_key(scope_client_ip(scope, self._policy))
         if not self._limiter.allow(client_key):
             retry_after = self._limiter.retry_after(client_key)
             response = JSONResponse(
@@ -170,7 +187,7 @@ def build_hosted_http_app(mcp: FastMCP[Any], *, settings: Settings) -> ASGIApp:
         rate=settings.hosted_rate_limit_per_minute / 60.0,
         burst=settings.hosted_rate_limit_burst,
     )
-    return ClientRateLimitMiddleware(app, limiter)
+    return ClientRateLimitMiddleware(app, limiter, ClientIpPolicy(settings.hosted_trusted_proxies))
 
 
 __all__ = [
@@ -178,4 +195,5 @@ __all__ = [
     "client_rate_limit_key",
     "hosted_transport_security",
     "refuse_private_target",
+    "scope_client_ip",
 ]

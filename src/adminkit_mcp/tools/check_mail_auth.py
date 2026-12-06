@@ -10,9 +10,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from adminkit_mcp.client import AdminKitClient, ApiUnavailable
+from adminkit_mcp.client import AdminKitClient, ApiOutage, ApiUnavailable
 from adminkit_mcp.envelope import ToolResponse, ToolStatus
-from adminkit_mcp.tools._common import map_check_result
+from adminkit_mcp.tools._common import map_check_result, outage_response
 
 TOOL = "check_mail_auth"
 MAIL_AUTH_PAGE = "https://adminkit.net/tools/spf-check/"
@@ -53,8 +53,11 @@ async def check_mail_auth(client: AdminKitClient, domain: str) -> ToolResponse:
 
 
 async def _from_site(client: AdminKitClient, domain: str) -> ToolResponse:
-    spf_resp = await client.call_site("/api/mailauth", params={"kind": "spf", "domain": domain})
-    dmarc_resp = await client.call_site("/api/mailauth", params={"kind": "dmarc", "domain": domain})
+    try:
+        spf_resp = await client.call_site("/api/mailauth", params={"kind": "spf", "domain": domain})
+        dmarc_resp = await client.call_site("/api/mailauth", params={"kind": "dmarc", "domain": domain})
+    except ApiOutage:
+        return outage_response(TOOL, what="The SPF/DMARC check", report_url=MAIL_AUTH_PAGE)
     spf = spf_resp.json()
     dmarc = dmarc_resp.json()
 

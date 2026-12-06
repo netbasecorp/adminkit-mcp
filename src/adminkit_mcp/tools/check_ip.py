@@ -8,9 +8,9 @@ verified-asset lookup, but is not usable yet.
 
 from __future__ import annotations
 
-from adminkit_mcp.client import AdminKitClient, ApiUnavailable
+from adminkit_mcp.client import AdminKitClient, ApiOutage, ApiUnavailable
 from adminkit_mcp.envelope import ToolResponse, not_available_yet
-from adminkit_mcp.tools._common import map_check_result
+from adminkit_mcp.tools._common import map_check_result, outage_response
 
 TOOL = "check_ip"
 MY_IP_PAGE = "https://adminkit.net/tools/my-ip/"
@@ -37,7 +37,10 @@ async def check_ip(client: AdminKitClient, ip: str | None = None) -> ToolRespons
 
 
 async def _from_site(client: AdminKitClient) -> ToolResponse:
-    resp = await client.call_site("/api/ip")
+    try:
+        resp = await client.call_site("/api/ip")
+    except ApiOutage:
+        return outage_response(TOOL, what="The my-IP check", report_url=MY_IP_PAGE)
     payload = resp.json()
     findings = []
     if payload.get("cgnatHint"):

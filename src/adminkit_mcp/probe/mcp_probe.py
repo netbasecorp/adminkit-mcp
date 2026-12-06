@@ -115,6 +115,12 @@ class McpProbeResult:
         }
 
 
+# What `json.loads` raises for a body that is not usable JSON. RecursionError: CPython's decoder
+# recurses per nesting level, so a server-sent b"[" * 100_000 exceeds the recursion limit; that
+# is just invalid JSON from the probe's point of view, never a crash.
+_INVALID_JSON = (json.JSONDecodeError, UnicodeDecodeError, RecursionError)
+
+
 @dataclass(frozen=True)
 class ProbeLimits:
     """Byte caps for everything read from the probed server."""
@@ -461,6 +467,9 @@ async def _fetch(
             )
         except httpx.HTTPError:
             return None
+        except httpx.InvalidURL as exc:  # not an HTTPError; a server-controlled URL can trigger it
+            ctx.refused_hops.append({"hop": hop, "reason": f"invalid URL: {exc}"})
+            return None
 
     return await _bounded(ctx, hop, run)
 
@@ -489,7 +498,7 @@ async def _read_json_body(
                         continue
                     try:
                         data = json.loads(ev.data)
-                    except (json.JSONDecodeError, UnicodeDecodeError):
+                    except _INVALID_JSON:
                         continue
                     if expect_id is None or _is_response_to(data, expect_id):
                         return data
@@ -505,7 +514,7 @@ async def _read_json_body(
     except StreamLimitError as exc:
         ctx.note_limit(hop, exc.limit, str(exc))
         return None
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except _INVALID_JSON:
         return None
 
 
@@ -652,6 +661,8 @@ async def _probe_legacy_sse(url: str, ctx: _ProbeContext) -> _TransportResult | 
         ctx.note_limit(progress.hop, exc.limit, str(exc))
     except httpx.HTTPError:
         pass
+    except httpx.InvalidURL as exc:
+        ctx.refused_hops.append({"hop": progress.hop, "reason": f"invalid URL: {exc}"})
     return progress.result
 
 
@@ -750,7 +761,7 @@ async def _read_matching_message(
         if ev.event == "message":
             try:
                 data = json.loads(ev.data)
-            except (json.JSONDecodeError, UnicodeDecodeError):
+            except _INVALID_JSON:
                 continue
             if isinstance(data, dict) and data.get("id") == expect_id:
                 return _extract_jsonrpc_result(data)

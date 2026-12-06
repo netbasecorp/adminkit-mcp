@@ -99,6 +99,18 @@ def not_available(tool: str, *, page: str, what: str) -> ToolResponse:
     )
 
 
+def outage_response(tool: str, *, what: str, report_url: str) -> ToolResponse:
+    """Envelope for a check whose Check API route *and* site-function fallback both failed with
+    an outage (transport error or 5xx): says it could not be reached, never fabricates data."""
+    return ToolResponse(
+        tool=tool,
+        status="not_available",
+        result={"message": f"{what} could not be reached on the Check API or the site right now."},
+        fix_hint="This is a temporary outage; retry shortly or use the public tool page.",
+        report_url=report_url,
+    )
+
+
 def validate_text_input(name: str, value: str, *, max_length: int) -> str | None:
     """Returns why a free-text tool argument is unacceptable (empty/blank or longer than
     `max_length`), or None if it may be sent. Checked locally so no request is made for it."""
