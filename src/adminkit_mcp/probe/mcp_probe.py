@@ -121,6 +121,74 @@ class McpProbeResult:
 _INVALID_JSON = (json.JSONDecodeError, UnicodeDecodeError, RecursionError)
 
 
+# Server-controlled documents (`serverInfo`, `protocolVersion`, OAuth metadata) are kept only as
+# known, flat, length-capped fields: a verbatim copy lets a hostile server nest JSON hundreds of
+# levels deep (`json.dumps` of the result then raises RecursionError) or bloat the tool output
+# with megabytes of strings.
+_MAX_SERVER_INFO_CHARS = 256
+_MAX_METADATA_CHARS = 512
+_MAX_AUTHORIZATION_SERVERS = 20
+_MAX_SCOPES = 50
+_MAX_ENDPOINT_FIELDS = 32
+_MAX_FIELD_NAME_CHARS = 64
+
+
+def _bounded_server_info(value: Any) -> dict[str, str] | None:
+    """`serverInfo.name` / `serverInfo.version` as strings of at most 256 characters."""
+    if not isinstance(value, dict):
+        return None
+    out: dict[str, str] = {}
+    for key in ("name", "version"):
+        item = value.get(key)
+        if isinstance(item, str):
+            out[key] = item[:_MAX_SERVER_INFO_CHARS]
+    return out
+
+
+def _bounded_protocol_version(value: Any) -> str | None:
+    """A negotiated `protocolVersion` string of at most 256 characters, else None."""
+    if isinstance(value, str) and len(value) <= _MAX_SERVER_INFO_CHARS:
+        return value
+    return None
+
+
+def _string_list(value: Any, max_items: int) -> list[str] | None:
+    if not isinstance(value, list):
+        return None
+    strings = [item[:_MAX_METADATA_CHARS] for item in value if isinstance(item, str)]
+    return strings[:max_items]
+
+
+def _bounded_oauth_metadata(data: dict[str, Any]) -> dict[str, Any]:
+    """The flat subset of RFC 9728 / RFC 8414 metadata kept as evidence: `resource`, `issuer`
+    and `*_endpoint` strings (<= 512 chars), `authorization_servers` (<= 20 strings) and
+    `scopes_supported` (<= 50 strings). Every other field, and any nested value, is dropped."""
+    out: dict[str, Any] = {}
+    for key in ("resource", "issuer"):
+        value = data.get(key)
+        if isinstance(value, str):
+            out[key] = value[:_MAX_METADATA_CHARS]
+    servers = _string_list(data.get("authorization_servers"), _MAX_AUTHORIZATION_SERVERS)
+    if servers is not None:
+        out["authorization_servers"] = servers
+    scopes = _string_list(data.get("scopes_supported"), _MAX_SCOPES)
+    if scopes is not None:
+        out["scopes_supported"] = scopes
+    endpoints = 0
+    for key, value in data.items():
+        if endpoints >= _MAX_ENDPOINT_FIELDS:
+            break
+        if (
+            isinstance(key, str)
+            and key.endswith("_endpoint")
+            and len(key) <= _MAX_FIELD_NAME_CHARS
+            and isinstance(value, str)
+        ):
+            out[key] = value[:_MAX_METADATA_CHARS]
+            endpoints += 1
+    return out
+
+
 @dataclass(frozen=True)
 class ProbeLimits:
     """Byte caps for everything read from the probed server."""
@@ -358,7 +426,7 @@ class _TransportResult:
     auth_required: bool
     init_status: int
     www_authenticate: str | None = None
-    server_info: dict[str, Any] | None = None
+    server_info: dict[str, str] | None = None
     negotiated_protocol_version: str | None = None
     tool_names: list[str] | None = None
     tools_list_status: int | None = None
@@ -586,8 +654,8 @@ async def _probe_streamable_http(url: str, ctx: _ProbeContext) -> _TransportResu
     return _TransportResult(
         auth_required=False,
         init_status=resp.status_code,
-        server_info=(result or {}).get("serverInfo"),
-        negotiated_protocol_version=(result or {}).get("protocolVersion"),
+        server_info=_bounded_server_info((result or {}).get("serverInfo")),
+        negotiated_protocol_version=_bounded_protocol_version((result or {}).get("protocolVersion")),
         tool_names=tool_names,
         tools_list_status=tools_status,
     )
@@ -733,8 +801,10 @@ async def _legacy_session(url: str, ctx: _ProbeContext, progress: _LegacyProgres
         result = progress.result = _TransportResult(auth_required=False, init_status=init_resp.status_code)
 
         init_result = await _read_matching_message(events, expect_id=1)
-        result.server_info = (init_result or {}).get("serverInfo")
-        result.negotiated_protocol_version = (init_result or {}).get("protocolVersion")
+        result.server_info = _bounded_server_info((init_result or {}).get("serverInfo"))
+        result.negotiated_protocol_version = _bounded_protocol_version(
+            (init_result or {}).get("protocolVersion")
+        )
 
         progress.hop = "legacy_tools_list"
         tools_resp = await _request(
@@ -800,7 +870,8 @@ async def _discover_oauth_metadata(url: str, ctx: _ProbeContext) -> dict[str, An
         return None
     data = resp.data
 
-    out: dict[str, Any] = {"protected_resource": data}
+    # Evidence gets the bounded copy; the second hop still reads the raw first entry.
+    out: dict[str, Any] = {"protected_resource": _bounded_oauth_metadata(data)}
     auth_servers = data.get("authorization_servers")
     if isinstance(auth_servers, list) and auth_servers and isinstance(auth_servers[0], str):
         hop = "oauth_authorization_server"
@@ -818,8 +889,8 @@ async def _discover_oauth_metadata(url: str, ctx: _ProbeContext) -> dict[str, An
             ctx.refused_hops.append({"hop": hop, "reason": reason or ""})
             return out
         as_resp = await _fetch(ctx, hop, "GET", as_meta_url, headers=accept_json)
-        if as_resp is not None and as_resp.status_code == 200 and as_resp.data is not None:
-            out["authorization_server"] = as_resp.data
+        if as_resp is not None and as_resp.status_code == 200 and isinstance(as_resp.data, dict):
+            out["authorization_server"] = _bounded_oauth_metadata(as_resp.data)
     return out
 
 

@@ -29,6 +29,7 @@ class FakeMcpConfig:
     support_legacy_sse: bool = False
     oauth_protected_resource: dict[str, Any] | None = None
     oauth_authorization_server: dict[str, Any] | None = None
+    initialize_result: dict[str, Any] | None = None  # None: the default serverInfo below
     received_methods: list[str] = field(default_factory=list)
 
 
@@ -136,6 +137,8 @@ class _Handler(BaseHTTPRequestHandler):
         self._send_json(200, {"jsonrpc": "2.0", "id": req_id, "result": self._result_for(method)})
 
     def _result_for(self, method: str | None) -> dict[str, Any]:
+        if method == "initialize" and self.config.initialize_result is not None:
+            return self.config.initialize_result
         if method == "initialize":
             return {
                 "protocolVersion": "2025-06-18",
