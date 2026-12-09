@@ -10,9 +10,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from adminkit_mcp.client import AdminKitClient, ApiOutage, ApiUnavailable
+from adminkit_mcp.client import AdminKitClient, ApiUnavailable
 from adminkit_mcp.envelope import ToolResponse, ToolStatus
-from adminkit_mcp.tools._common import map_check_result, outage_response
+from adminkit_mcp.tools._common import call_site_json, map_check_result, outage_response, site_error_response
 
 TOOL = "check_mail_auth"
 MAIL_AUTH_PAGE = "https://adminkit.net/tools/spf-check/"
@@ -53,13 +53,19 @@ async def check_mail_auth(client: AdminKitClient, domain: str) -> ToolResponse:
 
 
 async def _from_site(client: AdminKitClient, domain: str) -> ToolResponse:
-    try:
-        spf_resp = await client.call_site("/api/mailauth", params={"kind": "spf", "domain": domain})
-        dmarc_resp = await client.call_site("/api/mailauth", params={"kind": "dmarc", "domain": domain})
-    except ApiOutage:
-        return outage_response(TOOL, what="The SPF/DMARC check", report_url=MAIL_AUTH_PAGE)
-    spf = spf_resp.json()
-    dmarc = dmarc_resp.json()
+    # /api/mailauth answers bad input (invalid-domain, name-too-long) with 400 and a failed DNS
+    # walk (upstream-error) with 502, each with a JSON {status, message} body: an error result,
+    # not an outage.
+    results: list[dict[str, Any]] = []
+    for kind in ("spf", "dmarc"):
+        site = await call_site_json(client, "/api/mailauth", params={"kind": kind, "domain": domain})
+        if site is None:
+            return outage_response(TOOL, what="The SPF/DMARC check", report_url=MAIL_AUTH_PAGE)
+        payload, http_ok = site
+        if not http_ok:
+            return site_error_response(TOOL, payload, report_url=MAIL_AUTH_PAGE)
+        results.append(payload)
+    spf, dmarc = results
 
     findings = list(spf.get("findings", [])) + list(dmarc.get("findings", []))
     spf_status = spf.get("status")

@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
+
+import httpx
+import pytest
 
 from adminkit_mcp.client import AdminKitClient
 from adminkit_mcp.envelope import ToolResponse
@@ -246,3 +250,63 @@ async def test_check_mail_auth_spf_softfail_neutral_and_missing_all_warn() -> No
     result = await _run_with_spf(_site_spf("v=spf1 mx -all"))
     assert result.status == "ok"
     assert result.fix_hint is None
+
+
+async def _mail_via_site(handler: Callable[[httpx.Request], httpx.Response]) -> ToolResponse:
+    site = httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://adminkit.net")
+    client = AdminKitClient(all_not_implemented_api(), site)
+    try:
+        return await check_mail_auth(client, "example.com")
+    finally:
+        await client.aclose()
+
+
+async def test_check_mail_auth_site_400_invalid_domain_maps_to_error() -> None:
+    # site/functions/api/mailauth.ts answers a bad domain with HTTP 400 + {status, message}.
+    body = {"status": "invalid-domain", "message": "domain must be a valid hostname"}
+    result = await _mail_via_site(json_handler(400, body))
+    assert result.status == "error"
+    assert result.fix_hint == "domain must be a valid hostname"
+    assert result.result["status"] == "invalid-domain"
+
+
+async def test_check_mail_auth_site_502_upstream_error_is_error_not_outage() -> None:
+    message = "Mail authentication check failed or timed out, try again shortly"
+    result = await _mail_via_site(json_handler(502, {"status": "upstream-error", "message": message}))
+    assert result.status == "error"
+    assert result.fix_hint == message
+    assert "could not be reached" not in str(result.result)
+
+
+async def test_check_mail_auth_site_dmarc_502_after_spf_ok_is_error() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("kind") == "spf":
+            return httpx.Response(200, json=spf_payload(domain="example.com"))
+        return httpx.Response(502, json={"status": "upstream-error", "message": "DMARC lookup failed"})
+
+    result = await _mail_via_site(handler)
+    assert result.status == "error"
+    assert result.fix_hint == "DMARC lookup failed"
+
+
+@pytest.mark.parametrize("status_code", [502, 503])
+async def test_check_mail_auth_site_non_json_5xx_is_outage(status_code: int) -> None:
+    result = await _mail_via_site(lambda _r: httpx.Response(status_code, text="<html>Bad gateway</html>"))
+    assert result.status == "not_available"
+    assert "could not be reached" in result.result["message"]
+
+
+async def test_check_mail_auth_site_transport_error_is_outage() -> None:
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused (mocked)", request=request)
+
+    result = await _mail_via_site(refuse)
+    assert result.status == "not_available"
+    assert "could not be reached" in result.result["message"]
+
+
+async def test_check_mail_auth_site_non_json_4xx_is_error_not_exception() -> None:
+    result = await _mail_via_site(lambda _r: httpx.Response(404, text="Not Found"))
+    assert result.status == "error"
+    assert result.fix_hint is not None
+    assert "HTTP 404" in result.fix_hint

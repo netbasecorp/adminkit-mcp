@@ -111,6 +111,68 @@ def outage_response(tool: str, *, what: str, report_url: str) -> ToolResponse:
     )
 
 
+def site_error_body(response: httpx.Response | None) -> dict[str, Any] | None:
+    """The JSON error body of a non-2xx site-function response, or None when it has none.
+
+    The site functions answer their own errors (bad input as 400, an upstream DNS failure as
+    502) with a JSON object carrying a `status` string and usually a `message`; that is a real
+    answer, not an outage. A non-JSON body (a proxy/CDN error page), a non-object body, a
+    missing `status` or `status: "ok"` returns None, so the caller keeps its outage handling.
+    """
+    if response is None:
+        return None
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    status = payload.get("status")
+    if not isinstance(status, str) or not status or status == "ok":
+        return None
+    return payload
+
+
+async def call_site_json(
+    client: AdminKitClient, path: str, params: dict[str, Any] | None = None
+) -> tuple[dict[str, Any], bool] | None:
+    """GETs a site function and returns `(payload, ok)`: the JSON body and whether it was a
+    2xx answer. A 4xx/5xx with a JSON error body (`site_error_body`) is returned with
+    `ok=False`, and a 4xx without one as a synthetic `{"status": "http-error", "message": ...}`
+    body, so no raw `httpx.HTTPStatusError` escapes. Returns None for an outage (transport
+    error, or a 5xx without a JSON error body). A 429 still raises `ApiRateLimited`."""
+    try:
+        resp = await client.call_site(path, params=params)
+    except ApiOutage as exc:
+        body = site_error_body(exc.response)
+        return None if body is None else (body, False)
+    except ApiRateLimited:
+        raise
+    except httpx.HTTPStatusError as exc:
+        body = site_error_body(exc.response)
+        if body is None:
+            code = exc.response.status_code
+            body = {"status": "http-error", "message": f"The AdminKit site answered HTTP {code} for {path}."}
+        return body, False
+    payload = resp.json()
+    return (payload if isinstance(payload, dict) else {}), True
+
+
+def site_error_response(tool: str, payload: dict[str, Any], *, report_url: str) -> ToolResponse:
+    """Envelope for a site-function error body (`call_site_json` with `ok=False`): `error`,
+    with the site's `message` as `fix_hint`."""
+    message = payload.get("message")
+    message = str(message) if message else f"The site check returned status {payload.get('status')!r}."
+    return ToolResponse(
+        tool=tool,
+        status="error",
+        result={"status": payload.get("status"), "message": message},
+        evidence=payload,
+        fix_hint=message,
+        report_url=report_url,
+    )
+
+
 def validate_text_input(name: str, value: str, *, max_length: int) -> str | None:
     """Returns why a free-text tool argument is unacceptable (empty/blank or longer than
     `max_length`), or None if it may be sent. Checked locally so no request is made for it."""

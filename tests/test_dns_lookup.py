@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 
 import httpx
+import pytest
 
-from adminkit_mcp.client import AdminKitClient
+from adminkit_mcp.client import AdminKitClient, ApiRateLimited
+from adminkit_mcp.envelope import ToolResponse
 from adminkit_mcp.server import build_server
 from adminkit_mcp.tools.dns_lookup import ALLOWED_TYPES, dns_lookup
 from fakes.fake_api import (
@@ -73,22 +76,98 @@ async def test_dns_lookup_normalizes_type_case() -> None:
     assert result.result["type"] == "MX"
 
 
-async def test_dns_lookup_site_error_status_maps_to_error() -> None:
-    api = all_not_implemented_api()
-    site = make_client(
-        {
-            ("GET", "/api/dns"): json_handler(
-                200, dns_payload(name="bad..name", type_="A", status="invalid-name")
-            )
-        },
-        base_url="https://adminkit.net",
-    )
-    client = AdminKitClient(api, site)
+async def _dns_via_site(
+    handler: Callable[[httpx.Request], httpx.Response], name: str = "example.com"
+) -> ToolResponse:
+    site = httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://adminkit.net")
+    client = AdminKitClient(all_not_implemented_api(), site)
     try:
-        result = await dns_lookup(client, "bad..name", "A")
+        return await dns_lookup(client, name, "A")
     finally:
         await client.aclose()
+
+
+async def test_dns_lookup_site_400_invalid_name_maps_to_error() -> None:
+    # site/functions/api/dns.ts answers invalid-name with HTTP 400 and the usual JSON body.
+    body = {
+        "name": "bad..name",
+        "type": "A",
+        "status": "invalid-name",
+        "answers": [],
+        "message": "name must be a valid hostname",
+    }
+    result = await _dns_via_site(json_handler(400, body), name="bad..name")
     assert result.status == "error"
+    assert result.fix_hint == "name must be a valid hostname"
+    assert result.result["name"] == "bad..name"
+    assert result.evidence["status"] == "invalid-name"
+
+
+async def test_dns_lookup_site_400_invalid_type_maps_to_error() -> None:
+    body = {
+        "name": "example.com",
+        "type": "X",
+        "status": "invalid-type",
+        "answers": [],
+        "message": "bad type",
+    }
+    result = await _dns_via_site(json_handler(400, body))
+    assert result.status == "error"
+    assert result.fix_hint == "bad type"
+
+
+async def test_dns_lookup_site_502_upstream_error_is_error_not_outage() -> None:
+    body = {
+        "name": "example.com",
+        "type": "A",
+        "status": "upstream-error",
+        "answers": [],
+        "message": "DNS server returned RCODE 2, try again shortly",
+    }
+    result = await _dns_via_site(json_handler(502, body))
+    assert result.status == "error"
+    assert result.fix_hint == "DNS server returned RCODE 2, try again shortly"
+    assert "could not be reached" not in str(result.result)
+
+
+@pytest.mark.parametrize("status_code", [502, 503])
+async def test_dns_lookup_site_non_json_5xx_is_outage(status_code: int) -> None:
+    result = await _dns_via_site(lambda _r: httpx.Response(status_code, text="<html>Bad gateway</html>"))
+    assert result.status == "not_available"
+    assert "could not be reached" in result.result["message"]
+
+
+async def test_dns_lookup_site_5xx_json_without_status_is_outage() -> None:
+    result = await _dns_via_site(lambda _r: httpx.Response(502, json={"error": "bad gateway"}))
+    assert result.status == "not_available"
+
+
+async def test_dns_lookup_site_transport_error_is_outage() -> None:
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused (mocked)", request=request)
+
+    result = await _dns_via_site(refuse)
+    assert result.status == "not_available"
+    assert "could not be reached" in result.result["message"]
+
+
+async def test_dns_lookup_site_non_json_4xx_is_error_not_exception() -> None:
+    result = await _dns_via_site(lambda _r: httpx.Response(403, text="Forbidden"))
+    assert result.status == "error"
+    assert result.fix_hint is not None
+    assert "HTTP 403" in result.fix_hint
+
+
+async def test_dns_lookup_site_429_still_raises_rate_limited() -> None:
+    body = {
+        "name": "example.com",
+        "type": "A",
+        "status": "rate-limited",
+        "answers": [],
+        "message": "slow down",
+    }
+    with pytest.raises(ApiRateLimited):
+        await _dns_via_site(json_handler(429, body))
 
 
 async def test_dns_lookup_accepts_srv_sshfp_tlsa_and_sends_types_option() -> None:

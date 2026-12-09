@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from adminkit_mcp.client import AdminKitClient, ApiOutage, ApiUnavailable
+from adminkit_mcp.client import AdminKitClient, ApiUnavailable
 from adminkit_mcp.envelope import ToolResponse
-from adminkit_mcp.tools._common import map_check_result, outage_response
+from adminkit_mcp.tools._common import call_site_json, map_check_result, outage_response
 
 TOOL = "dns_lookup"
 DNS_LOOKUP_PAGE = "https://adminkit.net/tools/dns-lookup/"
@@ -35,18 +35,23 @@ async def dns_lookup(client: AdminKitClient, name: str, type: str = "A") -> Tool
 
 
 async def _from_site(client: AdminKitClient, name: str, record_type: str) -> ToolResponse:
-    try:
-        resp = await client.call_site("/api/dns", params={"name": name, "type": record_type})
-    except ApiOutage:
+    # /api/dns answers invalid-name/invalid-type with 400 and upstream-error (e.g. "DNS server
+    # returned RCODE 2") with 502, each with the same JSON body as a 200: an error, not an outage.
+    site = await call_site_json(client, "/api/dns", params={"name": name, "type": record_type})
+    if site is None:
         return outage_response(TOOL, what="DNS lookup", report_url=DNS_LOOKUP_PAGE)
-    payload = resp.json()
+    payload, http_ok = site
     status = payload.get("status")
+    ok = http_ok and status == "ok"
     answers = payload.get("answers", [])
+    fix_hint = None
+    if not ok:
+        fix_hint = payload.get("message") or f"The DNS lookup returned status {status!r}."
     return ToolResponse(
         tool=TOOL,
-        status="ok" if status == "ok" else "error",
+        status="ok" if ok else "error",
         result={"name": payload.get("name"), "type": payload.get("type"), "answers": answers},
         evidence=payload,
-        fix_hint=payload.get("message") if status != "ok" else None,
+        fix_hint=fix_hint,
         report_url=DNS_LOOKUP_PAGE,
     )
