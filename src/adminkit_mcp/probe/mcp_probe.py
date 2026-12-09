@@ -6,6 +6,14 @@ whatever OAuth metadata a server chooses to publish. Tool *names* only are ever 
 that exercises tools. Supports both the modern streamable-HTTP transport and the legacy
 HTTP+SSE transport, trying streamable HTTP first.
 
+Protocol eras: revisions up to 2025-11-25 open with an `initialize` handshake; 2026-07-28
+removed it (every request carries its version in `_meta` and the `MCP-Protocol-Version`
+header, and `server/discover` is mandatory). The probe sends `initialize` first; when the
+reply is what a modern-only server gives a handshake-era client (400/404/405/406, or a modern
+JSON-RPC error code), it retries statelessly with `server/discover` + `tools/list` at
+2026-07-28 and only falls back to the legacy HTTP+SSE transport if that reply is not
+recognisably modern either. The revision spoken is recorded as `evidence.protocol_version`.
+
 Every probe runs under one overall deadline (all hops: target vetting, initialize,
 tools/list, the legacy SSE stream, OAuth metadata) and every response body / SSE event is
 read as a stream and capped. A hop cut short by either is skipped and listed in the
@@ -40,13 +48,26 @@ from adminkit_mcp.probe.targets import (
 ProbeStatus = Literal["ok", "warn", "fail", "error", "skipped"]
 Severity = Literal["info", "low", "medium", "high", "critical"]
 
-_PROTOCOL_VERSION = "2025-06-18"
+# Latest handshake-era ("legacy") revision: what `initialize` asks for; the server answers with
+# the version it picks.
+_PROTOCOL_VERSION = "2025-11-25"
+# Stateless ("modern") revisions the probe speaks, preferred first.
+_MODERN_PROTOCOL_VERSIONS: tuple[str, ...] = ("2026-07-28",)
 _CLIENT_INFO = {"name": "adminkit-mcp-probe", "version": __version__}
 _INITIALIZE_PARAMS: dict[str, Any] = {
     "protocolVersion": _PROTOCOL_VERSION,
     "capabilities": {},
     "clientInfo": _CLIENT_INFO,
 }
+# MCP 2026-07-28 error codes that only a modern server sends (HeaderMismatch,
+# MissingRequiredClientCapability, UnsupportedProtocolVersion).
+_UNSUPPORTED_PROTOCOL_VERSION = -32022
+_MODERN_ERROR_CODES = frozenset({-32020, -32021, _UNSUPPORTED_PROTOCOL_VERSION})
+# Replies to `initialize` that a modern-only server gives a handshake-era client.
+_MODERN_HINT_STATUSES = frozenset({400, 404, 405, 406})
+_META_PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion"
+_META_SERVER_INFO = "io.modelcontextprotocol/serverInfo"
+_MAX_SUPPORTED_VERSIONS = 20
 _DEFAULT_TIMEOUT = 8.0
 _DEFAULT_DEADLINE = 20.0
 # Backstop only: every hop is already bounded by the deadline itself.
@@ -150,6 +171,14 @@ def _bounded_protocol_version(value: Any) -> str | None:
     if isinstance(value, str) and len(value) <= _MAX_SERVER_INFO_CHARS:
         return value
     return None
+
+
+def _bounded_versions(value: Any) -> list[str] | None:
+    """A server's `supported` / `supportedVersions` list: at most 20 strings of <= 256 chars."""
+    if not isinstance(value, list):
+        return None
+    versions = [v for v in value if isinstance(v, str) and len(v) <= _MAX_SERVER_INFO_CHARS]
+    return versions[:_MAX_SUPPORTED_VERSIONS]
 
 
 def _string_list(value: Any, max_items: int) -> list[str] | None:
@@ -263,6 +292,21 @@ def _jsonrpc_request(id_: int, method: str, params: dict[str, Any]) -> bytes:
     return json.dumps({"jsonrpc": "2.0", "id": id_, "method": method, "params": params}).encode()
 
 
+def _modern_params(version: str) -> dict[str, Any]:
+    """Per-request `_meta` of a stateless (2026-07-28+) request; no capabilities are declared."""
+    return {
+        "_meta": {
+            _META_PROTOCOL_VERSION: version,
+            "io.modelcontextprotocol/clientInfo": _CLIENT_INFO,
+            "io.modelcontextprotocol/clientCapabilities": {},
+        }
+    }
+
+
+def _modern_headers(base: dict[str, str], version: str, method: str) -> dict[str, str]:
+    return {**base, "MCP-Protocol-Version": version, "Mcp-Method": method}
+
+
 def _is_response_to(data: Any, id_: int) -> bool:
     """A JSON-RPC response (not a notification/request) to request `id_`."""
     return (
@@ -367,9 +411,10 @@ async def _probe(url: str, ctx: _ProbeContext) -> McpProbeResult:
 
     transport = "streamable-http"
     tr = await _probe_streamable_http(url, ctx)
-    if tr is None or (tr.incomplete is not None and tr.jsonrpc_error is None):
+    if tr is None or (tr.incomplete is not None and tr.jsonrpc_error is None and tr.protocol_era != "modern"):
         # Not streamable HTTP here, or an unexpected HTTP status to its `initialize`: a
-        # legacy-SSE-only server may still answer on /sse.
+        # legacy-SSE-only server may still answer on /sse. A server that answered with a
+        # modern (2026-07-28) JSON-RPC error is a streamable-HTTP server: no SSE fallback.
         legacy = await _probe_legacy_sse(url, ctx)
         if legacy is not None:
             tr, transport = legacy, "legacy-sse"
@@ -417,8 +462,18 @@ def _incomplete(
     evidence["initialize_status"] = tr.init_status
     if tr.jsonrpc_error is not None:
         evidence["initialize_jsonrpc_error"] = tr.jsonrpc_error
+    _add_era_evidence(tr, evidence)
     ctx.add_to(evidence)
     return _error(url, f"could not complete the MCP probe: {tr.incomplete}", evidence)
+
+
+def _add_era_evidence(tr: _TransportResult, evidence: dict[str, Any]) -> None:
+    if tr.protocol_era is not None:
+        evidence["protocol_era"] = tr.protocol_era
+    if tr.protocol_version is not None:
+        evidence["protocol_version"] = tr.protocol_version
+    if tr.discover is not None:
+        evidence["discover"] = tr.discover
 
 
 @dataclass
@@ -434,6 +489,15 @@ class _TransportResult:
     # (5xx/unexpected status, or a non-auth JSON-RPC error to `initialize`): an error result.
     incomplete: str | None = None
     jsonrpc_error: dict[str, Any] | None = None
+    # "legacy" (`initialize` handshake) or "modern" (stateless, 2026-07-28+); None if unknown.
+    protocol_era: str | None = None
+    # The revision the rest of the probe spoke (modern), or the one the server negotiated (legacy).
+    protocol_version: str | None = None
+    # The stateless `server/discover` attempt: {status, jsonrpc_error?, supported_versions?}.
+    discover: dict[str, Any] | None = None
+    # The request whose anonymous acceptance is the `no_auth_required` evidence.
+    handshake: str = "initialize"
+    handshake_status: int | None = None
 
 
 def _apply_transport_result(
@@ -449,14 +513,16 @@ def _apply_transport_result(
         evidence["server_info"] = tr.server_info
     if tr.negotiated_protocol_version is not None:
         evidence["negotiated_protocol_version"] = tr.negotiated_protocol_version
+    _add_era_evidence(tr, evidence)
 
     if not tr.auth_required:
+        status = tr.handshake_status if tr.handshake_status is not None else tr.init_status
         findings.append(
             McpFinding(
                 id="mcp.no_auth_required",
                 severity="high",
-                title="MCP server accepted `initialize` without authentication",
-                detail=f"`initialize` returned HTTP {tr.init_status} with no credentials presented.",
+                title=f"MCP server accepted `{tr.handshake}` without authentication",
+                detail=f"`{tr.handshake}` returned HTTP {status} with no credentials presented.",
                 fix_hint="Require OAuth 2.1 (or another credential) before serving MCP requests; "
                 "see the MCP authorization specification.",
             )
@@ -505,12 +571,14 @@ async def _request(
     content: bytes | None = None,
     read_body: bool = True,
     expect_id: int | None = None,
+    read_error_statuses: frozenset[int] = frozenset(),
 ) -> _Reply:
-    """One request with a capped, streamed body read (only for 200 replies). Raises httpx errors."""
+    """One request with a capped, streamed body read (only for 200 replies, or the listed error
+    statuses whose JSON-RPC error body matters). Raises httpx errors."""
     async with ctx.client.stream(method, url, headers=headers, content=content, timeout=ctx.timeout) as resp:
         data = (
             await _read_json_body(ctx, hop, resp, expect_id=expect_id)
-            if read_body and resp.status_code == 200
+            if read_body and (resp.status_code == 200 or resp.status_code in read_error_statuses)
             else None
         )
         return _Reply(resp.status_code, resp.headers, data)
@@ -525,13 +593,21 @@ async def _fetch(
     headers: dict[str, str],
     content: bytes | None = None,
     expect_id: int | None = None,
+    read_error_statuses: frozenset[int] = frozenset(),
 ) -> _Reply | None:
     """`_request` bounded by the deadline; None on a transport error or when cut/skipped."""
 
     async def run() -> _Reply | None:
         try:
             return await _request(
-                ctx, hop, method, url, headers=headers, content=content, expect_id=expect_id
+                ctx,
+                hop,
+                method,
+                url,
+                headers=headers,
+                content=content,
+                expect_id=expect_id,
+                read_error_statuses=read_error_statuses,
             )
         except httpx.HTTPError:
             return None
@@ -606,6 +682,14 @@ async def _probe_streamable_http(url: str, ctx: _ProbeContext) -> _TransportResu
             init_status=resp.status_code,
             www_authenticate=resp.headers.get("www-authenticate"),
         )
+    error = _jsonrpc_error(resp.data)
+    if resp.status_code in _MODERN_HINT_STATUSES or (
+        error is not None and error["code"] in _MODERN_ERROR_CODES
+    ):
+        # Possibly a stateless (2026-07-28+) server that has no `initialize`: ask it statelessly.
+        modern = await _probe_modern(url, ctx, headers, init_status=resp.status_code)
+        if modern is not None:
+            return modern
     if resp.status_code in (404, 405, 406):
         return None  # this origin does not speak streamable HTTP at this path
     if resp.status_code != 200:
@@ -614,7 +698,6 @@ async def _probe_streamable_http(url: str, ctx: _ProbeContext) -> _TransportResu
             init_status=resp.status_code,
             incomplete=f"`initialize` returned HTTP {resp.status_code}",
         )
-    error = _jsonrpc_error(resp.data)
     if error is not None:
         # A JSON-RPC error is not anonymous access: either the server enforces auth inside
         # JSON-RPC, or it failed and the probe cannot tell.
@@ -651,13 +734,125 @@ async def _probe_streamable_http(url: str, ctx: _ProbeContext) -> _TransportResu
     if tools_resp is not None and tools_resp.status_code == 200:
         tool_names = _tool_names(_extract_jsonrpc_result(tools_resp.data))
 
+    negotiated = _bounded_protocol_version((result or {}).get("protocolVersion"))
     return _TransportResult(
         auth_required=False,
         init_status=resp.status_code,
         server_info=_bounded_server_info((result or {}).get("serverInfo")),
-        negotiated_protocol_version=_bounded_protocol_version((result or {}).get("protocolVersion")),
+        negotiated_protocol_version=negotiated,
         tool_names=tool_names,
         tools_list_status=tools_status,
+        protocol_era="legacy",
+        protocol_version=negotiated,
+    )
+
+
+async def _probe_modern(
+    url: str, ctx: _ProbeContext, base_headers: dict[str, str], *, init_status: int
+) -> _TransportResult | None:
+    """Stateless MCP (2026-07-28+): `server/discover`, then `tools/list`, each carrying the
+    protocol version in `_meta` and `MCP-Protocol-Version`.
+
+    None unless the reply identifies a modern server (a `DiscoverResult`, a modern JSON-RPC
+    error code) or refuses credentials (401/403, JSON-RPC auth error); the caller then keeps
+    its legacy handling. An `UnsupportedProtocolVersionError` is retried with a version from
+    its `supported` list that the probe speaks; with none in common the result is an error
+    naming the server's versions."""
+    tried: list[str] = []
+    version = _MODERN_PROTOCOL_VERSIONS[0]
+    while True:
+        tried.append(version)
+        resp = await _fetch(
+            ctx,
+            "discover",
+            "POST",
+            url,
+            headers=_modern_headers(base_headers, version, "server/discover"),
+            content=_jsonrpc_request(1, "server/discover", _modern_params(version)),
+            expect_id=1,
+            read_error_statuses=frozenset({400, 404}),
+        )
+        if resp is None:
+            return None
+        discover: dict[str, Any] = {"status": resp.status_code}
+        if resp.status_code in (401, 403):
+            return _TransportResult(
+                auth_required=True,
+                init_status=init_status,
+                www_authenticate=resp.headers.get("www-authenticate"),
+                discover=discover,
+            )
+        error = _jsonrpc_error(resp.data)
+        if error is not None:
+            discover["jsonrpc_error"] = error
+            if resp.status_code == 200 and _is_auth_error(error):
+                return _TransportResult(
+                    auth_required=True,
+                    init_status=init_status,
+                    www_authenticate=resp.headers.get("www-authenticate"),
+                    discover=discover,
+                )
+            if error["code"] not in _MODERN_ERROR_CODES:
+                return None
+            if error["code"] != _UNSUPPORTED_PROTOCOL_VERSION:
+                return _TransportResult(
+                    auth_required=False,
+                    init_status=init_status,
+                    incomplete=f"`server/discover` returned JSON-RPC error {error['code']}"
+                    + (f": {error['message']}" if error["message"] else ""),
+                    protocol_era="modern",
+                    discover=discover,
+                )
+            err_data = resp.data["error"].get("data")
+            supported = _bounded_versions(err_data.get("supported") if isinstance(err_data, dict) else None)
+            discover["supported_versions"] = supported or []
+            common = [v for v in _MODERN_PROTOCOL_VERSIONS if v in (supported or []) and v not in tried]
+            if common:
+                version = common[0]
+                continue
+            return _TransportResult(
+                auth_required=False,
+                init_status=init_status,
+                incomplete="no MCP protocol version in common: the server supports "
+                + (", ".join(supported) if supported else "(none listed)")
+                + "; the probe speaks "
+                + ", ".join(_MODERN_PROTOCOL_VERSIONS)
+                + f" and {_PROTOCOL_VERSION} or earlier",
+                protocol_era="modern",
+                discover=discover,
+            )
+        result = _extract_jsonrpc_result(resp.data) if resp.status_code == 200 else None
+        supported = _bounded_versions((result or {}).get("supportedVersions"))
+        if result is None or supported is None:
+            return None  # not a DiscoverResult: not (recognisably) a modern server
+        discover["supported_versions"] = supported
+        break
+
+    meta = result.get("_meta")
+    tools_resp = await _fetch(
+        ctx,
+        "tools_list",
+        "POST",
+        url,
+        headers=_modern_headers(base_headers, version, "tools/list"),
+        content=_jsonrpc_request(2, "tools/list", _modern_params(version)),
+        expect_id=2,
+    )
+    tools_status = tools_resp.status_code if tools_resp is not None else None
+    tool_names: list[str] | None = None
+    if tools_resp is not None and tools_resp.status_code == 200:
+        tool_names = _tool_names(_extract_jsonrpc_result(tools_resp.data))
+    return _TransportResult(
+        auth_required=False,
+        init_status=init_status,
+        server_info=_bounded_server_info(meta.get(_META_SERVER_INFO) if isinstance(meta, dict) else None),
+        tool_names=tool_names,
+        tools_list_status=tools_status,
+        protocol_era="modern",
+        protocol_version=version,
+        discover=discover,
+        handshake="server/discover",
+        handshake_status=resp.status_code,
     )
 
 
@@ -805,6 +1000,8 @@ async def _legacy_session(url: str, ctx: _ProbeContext, progress: _LegacyProgres
         result.negotiated_protocol_version = _bounded_protocol_version(
             (init_result or {}).get("protocolVersion")
         )
+        result.protocol_era = "legacy"
+        result.protocol_version = result.negotiated_protocol_version
 
         progress.hop = "legacy_tools_list"
         tools_resp = await _request(
