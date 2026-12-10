@@ -19,9 +19,10 @@ tools/list, the legacy SSE stream, OAuth metadata) and every response body / SSE
 read as a stream and capped. A hop cut short by either is skipped and listed in the
 additive `evidence.limits` (`[{hop, limit, detail}]`) instead of hanging or buffering.
 
-This module is an independent, from-scratch implementation written for the open-source
-`mcp/` directory; it does not import or vendor code from the proprietary `checks/` library
-(see `LICENSES.md`).
+This module is an independent implementation written for the open-source `mcp/` directory; it
+does not import the proprietary `checks/` library (see `LICENSES.md`). The dangerous-tool-name
+token tables and tokenizer were deliberately ported from `checks/` by Netbase JSC (the owner of
+both) so the two probes give the same verdicts; they are released here under `mcp/`'s licence.
 """
 
 from __future__ import annotations
@@ -83,11 +84,22 @@ _AUTH_ERROR_RE = re.compile(
     r"forbidden|credential|access token|api[ _-]?key|bearer|login required)",
     re.IGNORECASE,
 )
-_DANGEROUS_TOOL_NAME_RE = re.compile(
-    r"(shell|exec|eval|subprocess|\bcmd\b|command|run_code|system|delete|rm_|file_write|"
-    r"write_file|http_fetch|fetch_url|curl|wget)",
-    re.IGNORECASE,
+# Tool names are matched on whole tokens (split on ``_``, ``-``, ``.``, other separators and
+# camelCase), never on substrings: ``form_submit`` is not ``rm``, ``retrieval_search`` is not
+# ``eval``, ``filesystem_info`` is not ``system``; ``run_cmd`` and ``runCmd`` are ``cmd``.
+# Same token tables and verdicts as the `checks/` MCP probe (kept in parity, not imported).
+_DANGEROUS_TOOL_TOKENS = frozenset(
+    {
+        "shell", "bash", "powershell", "exec", "execute", "eval", "subprocess", "cmd", "command",
+        "system", "delete", "rm", "curl", "wget",
+    }
+)  # fmt: skip
+_DANGEROUS_TOOL_TOKEN_PAIRS = frozenset(
+    {("run", "code"), ("file", "write"), ("write", "file"), ("http", "fetch"), ("fetch", "url")}
 )
+_CAMEL_LOWER_UPPER_RE = re.compile(r"([a-z0-9])([A-Z])")
+_CAMEL_ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_TOKEN_SEPARATOR_RE = re.compile(r"[^A-Za-z0-9]+")
 
 _SEVERITY_PENALTY: dict[Severity, int] = {
     "critical": 40,
@@ -138,8 +150,10 @@ class McpProbeResult:
 
 # What `json.loads` raises for a body that is not usable JSON. RecursionError: CPython's decoder
 # recurses per nesting level, so a server-sent b"[" * 100_000 exceeds the recursion limit; that
-# is just invalid JSON from the probe's point of view, never a crash.
-_INVALID_JSON = (json.JSONDecodeError, UnicodeDecodeError, RecursionError)
+# is just invalid JSON from the probe's point of view, never a crash. ValueError (the base of
+# JSONDecodeError and UnicodeDecodeError) also covers an integer literal longer than the
+# int max-str-digits limit (4300), which json.loads rejects with a plain ValueError.
+_INVALID_JSON: tuple[type[Exception], ...] = (ValueError, RecursionError)
 
 
 # Server-controlled documents (`serverInfo`, `protocolVersion`, OAuth metadata) are kept only as
@@ -540,7 +554,7 @@ def _apply_transport_result(
                     "enumerate tools.",
                 )
             )
-            dangerous = [name for name in tr.tool_names if _DANGEROUS_TOOL_NAME_RE.search(name)]
+            dangerous = [name for name in tr.tool_names if is_dangerous_tool_name(name)]
             if dangerous:
                 findings.append(
                     McpFinding(
@@ -552,6 +566,20 @@ def _apply_transport_result(
                         "human approval before any call.",
                     )
                 )
+
+
+def tool_name_tokens(name: str) -> list[str]:
+    """Lower-cased tokens of a tool name: ``runShellCMD.v2`` -> ``["run", "shell", "cmd", "v2"]``."""
+    spaced = _CAMEL_ACRONYM_RE.sub(r"\1_\2", _CAMEL_LOWER_UPPER_RE.sub(r"\1_\2", name))
+    return [token.lower() for token in _TOKEN_SEPARATOR_RE.split(spaced) if token]
+
+
+def is_dangerous_tool_name(name: str) -> bool:
+    """True if a token (or adjacent token pair) of ``name`` suggests shell/file/network access."""
+    tokens = tool_name_tokens(name)
+    if any(token in _DANGEROUS_TOOL_TOKENS for token in tokens):
+        return True
+    return any(pair in _DANGEROUS_TOOL_TOKEN_PAIRS for pair in zip(tokens, tokens[1:], strict=False))
 
 
 @dataclass
@@ -716,6 +744,14 @@ async def _probe_streamable_http(url: str, ctx: _ProbeContext) -> _TransportResu
         )
 
     result = _extract_jsonrpc_result(resp.data)
+    if result is None:
+        # Not JSON (an HTML SPA), JSON without a JSON-RPC result (`{"ok": true}`), or hostile:
+        # nothing shows an MCP server accepted the call, so this is not anonymous access.
+        return _TransportResult(
+            auth_required=False,
+            init_status=resp.status_code,
+            incomplete="`initialize` returned 200 without a valid JSON-RPC result",
+        )
     session_id = resp.headers.get("mcp-session-id")
     tool_names: list[str] | None = None
     tools_headers = dict(headers)
