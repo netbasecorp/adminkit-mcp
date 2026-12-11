@@ -32,6 +32,7 @@ import json
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Literal
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
@@ -1066,15 +1067,24 @@ async def _read_matching_message(
                 data = json.loads(ev.data)
             except _INVALID_JSON:
                 continue
-            if isinstance(data, dict) and data.get("id") == expect_id:
+            if _is_response_to(data, expect_id):
                 return _extract_jsonrpc_result(data)
         if seen >= max_events:
             break
     return None
 
 
+def _well_known_url(identifier: str, suffix: str) -> str:
+    """`/.well-known/<suffix>` inserted between the host and the path (RFC 8414 §3.1, RFC 9728
+    §3.1), after any terminating `/` is removed: `https://as.test/tenant1` ->
+    `https://as.test/.well-known/<suffix>/tenant1`. No path gives the plain origin form."""
+    parts = urlsplit(identifier)
+    path = parts.path.rstrip("/")
+    return urlunsplit((parts.scheme, parts.netloc, f"/.well-known/{suffix}{path}", parts.query, ""))
+
+
 def _as_metadata_url(issuer: str) -> str | None:
-    """`<issuer>/.well-known/oauth-authorization-server`, or None for an unusable issuer
+    """The RFC 8414 metadata URL of `issuer`, or None for an unusable issuer
     (not http(s), no host, userinfo, query or fragment)."""
     try:
         parts = urlsplit(issuer.strip())
@@ -1085,23 +1095,39 @@ def _as_metadata_url(issuer: str) -> str | None:
         return None
     if parts.query or parts.fragment or "?" in issuer or "#" in issuer or "@" in parts.netloc:
         return None
-    path = parts.path.rstrip("/") + "/.well-known/oauth-authorization-server"
-    return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+    return _well_known_url(urlunsplit(parts), "oauth-authorization-server")
+
+
+def _protected_resource_metadata_urls(url: str) -> list[str]:
+    """Where to look for the RFC 9728 metadata of the MCP endpoint `url`: the path-inserted form
+    first, then the origin form as a fallback."""
+    parts = urlsplit(url)
+    urls = [_well_known_url(url, "oauth-protected-resource")]
+    origin_url = f"{parts.scheme}://{parts.netloc}/.well-known/oauth-protected-resource"
+    if origin_url not in urls:
+        urls.append(origin_url)
+    return urls
 
 
 async def _discover_oauth_metadata(url: str, ctx: _ProbeContext) -> dict[str, Any] | None:
-    origin = f"{urlsplit(url).scheme}://{urlsplit(url).netloc}"
     accept_json = {"Accept": "application/json"}
-    resp = await _fetch(
-        ctx,
-        "oauth_protected_resource",
-        "GET",
-        origin + "/.well-known/oauth-protected-resource",
-        headers=accept_json,
-    )
-    if resp is None or resp.status_code != 200 or not isinstance(resp.data, dict):
+    data: Any = None
+    for metadata_url in _protected_resource_metadata_urls(url):
+        hop = "oauth_protected_resource"
+        vetting = await _bounded(ctx, hop, partial(_hop_vetting, metadata_url, ctx.allow_private))
+        if vetting is None:
+            return None  # deadline reached while vetting; already noted
+        if vetting[0] is not None:
+            ctx.refused_hops.append({"hop": hop, "reason": vetting[0]})
+            continue
+        resp = await _fetch(ctx, hop, "GET", metadata_url, headers=accept_json)
+        if resp is None and ctx.deadline_hit:
+            return None
+        if resp is not None and resp.status_code == 200:
+            data = resp.data
+            break
+    if not isinstance(data, dict):
         return None
-    data = resp.data
 
     # Evidence gets the bounded copy; the second hop still reads the raw first entry.
     out: dict[str, Any] = {"protected_resource": _bounded_oauth_metadata(data)}
