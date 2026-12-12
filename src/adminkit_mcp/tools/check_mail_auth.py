@@ -10,9 +10,17 @@ from __future__ import annotations
 
 from typing import Any
 
+import httpx
+
 from adminkit_mcp.client import AdminKitClient, ApiUnavailable
 from adminkit_mcp.envelope import ToolResponse, ToolStatus
-from adminkit_mcp.tools._common import call_site_json, map_check_result, outage_response, site_error_response
+from adminkit_mcp.tools._common import (
+    api_error_response,
+    call_site_json,
+    map_check_result,
+    outage_response,
+    site_error_response,
+)
 
 TOOL = "check_mail_auth"
 MAIL_AUTH_PAGE = "https://adminkit.net/tools/spf-check/"
@@ -49,6 +57,8 @@ async def check_mail_auth(client: AdminKitClient, domain: str) -> ToolResponse:
         resp = await client.call_api("POST", "/v1/check/mail", json={"target": domain, "options": {}})
     except ApiUnavailable:
         return await _from_site(client, domain)
+    except httpx.HTTPStatusError as exc:
+        return api_error_response(TOOL, exc.response, report_url=MAIL_AUTH_PAGE)
     return map_check_result(TOOL, resp.json(), fallback_report_url=MAIL_AUTH_PAGE)
 
 

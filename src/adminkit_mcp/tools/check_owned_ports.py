@@ -11,9 +11,11 @@ result rather than fabricating one.
 
 from __future__ import annotations
 
+import httpx
+
 from adminkit_mcp.client import AdminKitClient, ApiUnavailable
 from adminkit_mcp.envelope import ToolResponse
-from adminkit_mcp.tools._common import map_check_result
+from adminkit_mcp.tools._common import api_error_response, map_check_result
 
 TOOL = "check_owned_ports"
 PORT_CHECK_PAGE = "https://adminkit.net/tools/port-check/"
@@ -31,4 +33,6 @@ async def check_owned_ports(client: AdminKitClient, target: str) -> ToolResponse
             "check tool page.",
             report_url=PORT_CHECK_PAGE,
         )
+    except httpx.HTTPStatusError as exc:
+        return api_error_response(TOOL, exc.response, report_url=PORT_CHECK_PAGE)
     return map_check_result(TOOL, resp.json(), fallback_report_url=PORT_CHECK_PAGE)

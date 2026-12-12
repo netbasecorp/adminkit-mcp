@@ -30,6 +30,7 @@ class FakeMcpConfig:
     oauth_protected_resource: dict[str, Any] | None = None
     oauth_authorization_server: dict[str, Any] | None = None
     initialize_result: dict[str, Any] | None = None  # None: the default serverInfo below
+    sse_content_type: str = "text/event-stream"  # Content-Type of the legacy /sse stream
     received_methods: list[str] = field(default_factory=list)
 
 
@@ -78,7 +79,7 @@ class _Handler(BaseHTTPRequestHandler):
         inbox: queue.Queue[str] = queue.Queue()
         self.sse_queues[session_id] = inbox
         self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Type", self.config.sse_content_type)
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "close")
         self.end_headers()

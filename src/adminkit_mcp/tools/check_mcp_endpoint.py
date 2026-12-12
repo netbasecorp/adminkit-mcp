@@ -9,10 +9,12 @@ public API could not reach them anyway, and they must not be sent to api.adminki
 
 from __future__ import annotations
 
+import httpx
+
 from adminkit_mcp.client import AdminKitClient, ApiUnavailable
 from adminkit_mcp.envelope import ToolResponse
 from adminkit_mcp.probe.mcp_probe import probe_mcp_endpoint
-from adminkit_mcp.tools._common import map_check_result
+from adminkit_mcp.tools._common import api_error_response, map_check_result
 
 TOOL = "check_mcp_endpoint"
 MCP_CHECK_PAGE = "https://adminkit.net/tools/mcp-check/"
@@ -27,6 +29,9 @@ async def check_mcp_endpoint(client: AdminKitClient, url: str, allow_private: bo
             return map_check_result(TOOL, resp.json(), fallback_report_url=MCP_CHECK_PAGE)
         except ApiUnavailable:
             pass
+        except httpx.HTTPStatusError as exc:
+            # The API refused the target (e.g. 422): report that, do not probe it locally instead.
+            return api_error_response(TOOL, exc.response, report_url=MCP_CHECK_PAGE)
 
     # Never reuse `client`'s httpx clients here: they carry the AdminKit API key header,
     # which must not be sent to an arbitrary third-party URL being probed.

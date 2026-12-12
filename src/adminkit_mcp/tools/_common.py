@@ -48,14 +48,32 @@ async def run_check(
     fallback_report_url: str | None = None,
 ) -> ToolResponse | None:
     """POSTs `/v1/check/{kind}`. Returns None on 404/501 or an outage (transport error, 5xx)
-    so the caller can fall back."""
+    so the caller can fall back; any other 4xx (e.g. a 422 invalid target) is an "error"
+    envelope (`api_error_response`)."""
     try:
         resp = await client.call_api(
             "POST", f"/v1/check/{kind}", json={"target": target, "options": options or {}}
         )
     except ApiUnavailable:
         return None
+    except httpx.HTTPStatusError as exc:
+        return api_error_response(tool, exc.response, report_url=fallback_report_url)
     return map_check_result(tool, resp.json(), fallback_report_url=fallback_report_url)
+
+
+def api_error_response(tool: str, response: httpx.Response, *, report_url: str | None = None) -> ToolResponse:
+    """Envelope for a Check API 4xx that `call_api` left as `httpx.HTTPStatusError` (anything
+    but 404/429): `error`, with the problem+json `detail` (or `title`) as the message, e.g. the
+    platform's 422 for an invalid target (`platform/adminkit/check/validation.py`)."""
+    code = response.status_code
+    message = _problem_detail(response) or f"The Check API rejected the request (HTTP {code})."
+    return ToolResponse(
+        tool=tool,
+        status="error",
+        result={"message": message, "http_status": code},
+        fix_hint=message,
+        report_url=report_url,
+    )
 
 
 def rate_limit_fix_hint(seconds: int | None) -> str:
@@ -242,17 +260,24 @@ async def call_tools_api(
         return ToolResponse(
             tool=tool,
             status="error",
-            result={"message": _problem_detail(exc.response)},
+            result={
+                "message": _problem_detail(exc.response)
+                or f"Invalid input (HTTP {exc.response.status_code})."
+            },
             report_url=report_url,
         )
     payload: dict[str, Any] = resp.json()
     return payload
 
 
-def _problem_detail(response: httpx.Response) -> str:
+def _problem_detail(response: httpx.Response) -> str | None:
+    """The problem+json `detail` (else `title`) of an error response, or None when the body is
+    not a JSON object or carries neither."""
     try:
         payload = response.json()
     except ValueError:
-        return f"Invalid input (HTTP {response.status_code})."
+        return None
+    if not isinstance(payload, dict):
+        return None
     detail = payload.get("detail") or payload.get("title")
-    return str(detail) if detail else f"Invalid input (HTTP {response.status_code})."
+    return str(detail) if detail else None

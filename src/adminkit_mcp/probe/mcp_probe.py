@@ -647,6 +647,13 @@ async def _fetch(
     return await _bounded(ctx, hop, run)
 
 
+def _is_event_stream(resp: httpx.Response) -> bool:
+    """Whether the response media type is `text/event-stream`. Media types are case-insensitive
+    (RFC 9110 §8.3.1), and parameters such as `; charset=utf-8` are ignored."""
+    content_type = str(resp.headers.get("content-type", ""))
+    return content_type.split(";", 1)[0].strip().lower() == "text/event-stream"
+
+
 async def _read_json_body(
     ctx: _ProbeContext, hop: str, resp: httpx.Response, *, expect_id: int | None = None
 ) -> Any:
@@ -658,7 +665,7 @@ async def _read_json_body(
     Without `expect_id` the first event with parseable JSON is returned."""
     limits = ctx.limits
     try:
-        if "text/event-stream" in resp.headers.get("content-type", ""):
+        if _is_event_stream(resp):
             lines = iter_capped_lines(
                 resp.aiter_bytes(),
                 max_line_bytes=limits.max_sse_event_bytes,
@@ -973,7 +980,7 @@ async def _legacy_session(url: str, ctx: _ProbeContext, progress: _LegacyProgres
     async with ctx.client.stream(
         "GET", sse_url, headers={"Accept": "text/event-stream"}, timeout=ctx.timeout
     ) as resp:
-        if resp.status_code != 200 or "text/event-stream" not in resp.headers.get("content-type", ""):
+        if resp.status_code != 200 or not _is_event_stream(resp):
             return None
         lines = iter_capped_lines(
             resp.aiter_bytes(),
