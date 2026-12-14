@@ -493,8 +493,9 @@ def _add_era_evidence(tr: _TransportResult, evidence: dict[str, Any]) -> None:
 
 @dataclass
 class _TransportResult:
-    auth_required: bool
-    init_status: int
+    # None: the server neither refused nor answered `initialize` (legacy SSE stream only).
+    auth_required: bool | None
+    init_status: int | None
     www_authenticate: str | None = None
     server_info: dict[str, str] | None = None
     negotiated_protocol_version: str | None = None
@@ -513,12 +514,21 @@ class _TransportResult:
     # The request whose anonymous acceptance is the `no_auth_required` evidence.
     handshake: str = "initialize"
     handshake_status: int | None = None
+    # Legacy SSE: the stream opened without credentials but no `initialize` result arrived. The
+    # stream is the only evidence (`mcp.legacy_sse_no_auth`); this says what is missing.
+    legacy_stream_only: str | None = None
+    sse_url: str | None = None
+    # Legacy SSE: HTTP status of the anonymous GET of the stream.
+    sse_status: int | None = None
 
 
 def _apply_transport_result(
     tr: _TransportResult, evidence: dict[str, Any], findings: list[McpFinding]
 ) -> None:
-    evidence["initialize_status"] = tr.init_status
+    if tr.init_status is not None:
+        evidence["initialize_status"] = tr.init_status
+    if tr.sse_status is not None:
+        evidence["sse_status"] = tr.sse_status
     evidence["auth_required"] = tr.auth_required
     if tr.jsonrpc_error is not None:
         evidence["initialize_jsonrpc_error"] = tr.jsonrpc_error
@@ -530,7 +540,19 @@ def _apply_transport_result(
         evidence["negotiated_protocol_version"] = tr.negotiated_protocol_version
     _add_era_evidence(tr, evidence)
 
-    if not tr.auth_required:
+    if tr.legacy_stream_only is not None:
+        evidence["incomplete"] = tr.legacy_stream_only
+        findings.append(
+            McpFinding(
+                id="mcp.legacy_sse_no_auth",
+                severity="high",
+                title="Legacy MCP SSE transport opens a stream without authentication",
+                detail=f"GET {tr.sse_url} returned 200 text/event-stream with no credentials.",
+                fix_hint="Require the same authentication on the legacy /sse endpoint as on the "
+                "streamable HTTP endpoint, or disable the deprecated SSE transport.",
+            )
+        )
+    if tr.auth_required is False:
         status = tr.handshake_status if tr.handshake_status is not None else tr.init_status
         findings.append(
             McpFinding(
@@ -980,8 +1002,24 @@ async def _legacy_session(url: str, ctx: _ProbeContext, progress: _LegacyProgres
     async with ctx.client.stream(
         "GET", sse_url, headers={"Accept": "text/event-stream"}, timeout=ctx.timeout
     ) as resp:
+        if resp.status_code in (401, 403):
+            return _TransportResult(
+                auth_required=True,
+                init_status=None,
+                sse_status=resp.status_code,
+                www_authenticate=resp.headers.get("www-authenticate"),
+            )
         if resp.status_code != 200 or not _is_event_stream(resp):
             return None
+        # From here on the anonymous stream itself is the evidence; it is replaced by what the
+        # session shows next, and kept if the deadline or a cap cuts the session.
+        result = progress.result = _TransportResult(
+            auth_required=None,
+            init_status=None,
+            legacy_stream_only="legacy SSE stream sent no `endpoint` event",
+            sse_url=sse_url,
+            sse_status=resp.status_code,
+        )
         lines = iter_capped_lines(
             resp.aiter_bytes(),
             max_line_bytes=limits.max_sse_event_bytes,
@@ -995,7 +1033,7 @@ async def _legacy_session(url: str, ctx: _ProbeContext, progress: _LegacyProgres
                 endpoint = ev.data
                 break
         if endpoint is None:
-            return _TransportResult(auth_required=True, init_status=resp.status_code)
+            return result
 
         # The endpoint comes from the probed server: never let it move the probe to
         # another origin, and vet it like the user URL. A malformed one ("http://[::1",
@@ -1016,6 +1054,7 @@ async def _legacy_session(url: str, ctx: _ProbeContext, progress: _LegacyProgres
 
         json_headers = {"Content-Type": "application/json"}
         progress.hop = "legacy_initialize"
+        result.legacy_stream_only = "legacy SSE `initialize` got no HTTP reply"
         init_resp = await _request(
             ctx,
             progress.hop,
@@ -1029,22 +1068,32 @@ async def _legacy_session(url: str, ctx: _ProbeContext, progress: _LegacyProgres
             return _TransportResult(
                 auth_required=True,
                 init_status=init_resp.status_code,
+                sse_status=resp.status_code,
                 www_authenticate=init_resp.headers.get("www-authenticate"),
             )
         if init_resp.status_code >= 400:
             return _TransportResult(
                 auth_required=False,
                 init_status=init_resp.status_code,
+                sse_status=resp.status_code,
                 incomplete=f"legacy SSE `initialize` returned HTTP {init_resp.status_code}",
             )
-        result = progress.result = _TransportResult(auth_required=False, init_status=init_resp.status_code)
-
-        init_result = await _read_matching_message(events, expect_id=1)
-        result.server_info = _bounded_server_info((init_result or {}).get("serverInfo"))
-        result.negotiated_protocol_version = _bounded_protocol_version(
-            (init_result or {}).get("protocolVersion")
-        )
+        result.init_status = init_resp.status_code
         result.protocol_era = "legacy"
+        result.legacy_stream_only = (
+            f"legacy SSE `initialize` got HTTP {init_resp.status_code} but no JSON-RPC result on the stream"
+        )
+        # A 2xx to the POST only means the message was queued: anonymous access is shown by the
+        # `initialize` result on the stream, not by the POST status.
+        init_reply = await _read_matching_message(events, expect_id=1)
+        init_result = _extract_jsonrpc_result(init_reply)
+        if init_result is None:
+            result.jsonrpc_error = _jsonrpc_error(init_reply)
+            return result
+        result.auth_required = False
+        result.legacy_stream_only = None
+        result.server_info = _bounded_server_info(init_result.get("serverInfo"))
+        result.negotiated_protocol_version = _bounded_protocol_version(init_result.get("protocolVersion"))
         result.protocol_version = result.negotiated_protocol_version
 
         progress.hop = "legacy_tools_list"
@@ -1059,13 +1108,14 @@ async def _legacy_session(url: str, ctx: _ProbeContext, progress: _LegacyProgres
         )
         result.tools_list_status = tools_resp.status_code
         if tools_resp.status_code < 400:
-            result.tool_names = _tool_names(await _read_matching_message(events, expect_id=2))
+            tools_reply = await _read_matching_message(events, expect_id=2)
+            result.tool_names = _tool_names(_extract_jsonrpc_result(tools_reply))
         return result
 
 
-async def _read_matching_message(
-    events: Any, *, expect_id: int, max_events: int = 10
-) -> dict[str, Any] | None:
+async def _read_matching_message(events: Any, *, expect_id: int, max_events: int = 10) -> Any:
+    """The JSON-RPC response (result or error) to `expect_id` from the next `max_events` SSE
+    events, or None."""
     seen = 0
     async for ev in events:
         seen += 1
@@ -1075,7 +1125,7 @@ async def _read_matching_message(
             except _INVALID_JSON:
                 continue
             if _is_response_to(data, expect_id):
-                return _extract_jsonrpc_result(data)
+                return data
         if seen >= max_events:
             break
     return None

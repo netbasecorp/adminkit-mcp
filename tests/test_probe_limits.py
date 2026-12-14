@@ -197,7 +197,9 @@ async def test_deadline_cuts_a_silent_legacy_sse_stream(serve: Callable[..., str
     base = serve({("POST", "/sse"): _status(405), ("GET", "/sse"): silent_sse})
     payload, elapsed = await _timed_probe(base + "/sse", timeout=30.0, deadline=1.5)
     assert elapsed < 1.5 + 1.0
-    assert payload["status"] == "error"
+    assert payload["status"] == "fail"
+    assert {f["id"] for f in payload["findings"]} == {"mcp.legacy_sse_no_auth", "mcp.no_tls"}
+    assert payload["evidence"]["incomplete"] == "legacy SSE stream sent no `endpoint` event"
     assert _limits(payload)["deadline"]["hop"] == "sse_stream"
 
 
@@ -225,7 +227,9 @@ async def test_endless_sse_stream_stops_at_stream_cap(serve: Callable[..., str])
     finally:
         tracemalloc.stop()
     assert elapsed < 5.0
-    assert payload["status"] == "error"
+    assert payload["status"] == "fail"
+    assert {f["id"] for f in payload["findings"]} == {"mcp.legacy_sse_no_auth", "mcp.no_tls"}
+    assert payload["evidence"]["incomplete"] == "legacy SSE stream sent no `endpoint` event"
     note = _limits(payload)["stream_bytes"]
     assert note["hop"] == "sse_stream"
     assert peak < 4 * 1024 * 1024
@@ -252,7 +256,10 @@ async def test_endless_sse_after_initialize_keeps_partial_result(serve: Callable
     base = serve({("POST", "/sse"): _status(405), ("GET", "/sse"): sse, ("POST", "/messages"): _status(202)})
     payload, _ = await _timed_probe(base + "/sse", deadline=10.0, limits=SMALL)
     assert payload["evidence"]["transport"] == "legacy-sse"
-    assert "mcp.no_auth_required" in {f["id"] for f in payload["findings"]}
+    assert {f["id"] for f in payload["findings"]} == {"mcp.legacy_sse_no_auth", "mcp.no_tls"}
+    assert payload["evidence"]["incomplete"] == (
+        "legacy SSE `initialize` got HTTP 202 but no JSON-RPC result on the stream"
+    )
     assert _limits(payload)["stream_bytes"]["hop"] == "legacy_initialize"
 
 
