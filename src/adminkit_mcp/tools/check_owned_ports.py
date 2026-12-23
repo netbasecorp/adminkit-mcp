@@ -15,7 +15,12 @@ import httpx
 
 from adminkit_mcp.client import AdminKitClient, ApiUnavailable
 from adminkit_mcp.envelope import ToolResponse
-from adminkit_mcp.tools._common import api_error_response, map_check_result
+from adminkit_mcp.tools._common import (
+    api_error_response,
+    json_object,
+    map_check_result,
+    unexpected_body_response,
+)
 
 TOOL = "check_owned_ports"
 PORT_CHECK_PAGE = "https://adminkit.net/tools/port-check/"
@@ -35,4 +40,7 @@ async def check_owned_ports(client: AdminKitClient, target: str) -> ToolResponse
         )
     except httpx.HTTPStatusError as exc:
         return api_error_response(TOOL, exc.response, report_url=PORT_CHECK_PAGE)
-    return map_check_result(TOOL, resp.json(), fallback_report_url=PORT_CHECK_PAGE)
+    payload = json_object(resp)
+    if payload is None:
+        return unexpected_body_response(TOOL, what="The Check API", report_url=PORT_CHECK_PAGE)
+    return map_check_result(TOOL, payload, fallback_report_url=PORT_CHECK_PAGE)

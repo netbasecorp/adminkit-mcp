@@ -4,6 +4,12 @@ AdminKit only ever reports on the IP address that is actually making the request
 section 18.2: scanning someone else's IP is out of scope without verified ownership), so
 the optional `ip` argument is accepted for forward compatibility with a future
 verified-asset lookup, but is not usable yet.
+
+On the public hosted `--http` endpoint the request to `/v1/check/my-ip` would come from the
+hosted server itself, so the answer would be the server's IP, not the caller's: hosted mode
+answers `hosted_check_ip()` instead and sends no request. Forwarding headers are not used to
+guess the caller's IP either (they are client-controlled unless a trusted proxy set them, and
+the API would still see the server).
 """
 
 from __future__ import annotations
@@ -22,6 +28,23 @@ from adminkit_mcp.tools._common import (
 
 TOOL = "check_ip"
 MY_IP_PAGE = "https://adminkit.net/tools/my-ip/"
+
+
+def hosted_check_ip() -> ToolResponse:
+    """The hosted endpoint's `check_ip` answer: it cannot see the caller's own public IP, so it
+    says so and points to the my-IP page (which the caller's browser reaches directly)."""
+    return ToolResponse(
+        tool=TOOL,
+        status="skipped",
+        result={
+            "message": "The public hosted AdminKit MCP endpoint cannot see your own public IP: the "
+            "lookup would be made by the hosted server, so it would report the server's address, "
+            "not yours. Open the AdminKit my-IP page from your own network, or run `adminkit-mcp` "
+            "locally (pip install adminkit-mcp) to check it."
+        },
+        fix_hint=f"Open {MY_IP_PAGE} from the network you want to check.",
+        report_url=MY_IP_PAGE,
+    )
 
 
 async def check_ip(client: AdminKitClient, ip: str | None = None) -> ToolResponse:

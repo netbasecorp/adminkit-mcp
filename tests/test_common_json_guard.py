@@ -10,7 +10,7 @@ import pytest
 
 from adminkit_mcp.client import AdminKitClient
 from adminkit_mcp.envelope import ToolResponse
-from adminkit_mcp.tools._common import call_site_json, call_tools_api, run_check
+from adminkit_mcp.tools._common import call_site_json, call_tools_api, map_check_result, run_check
 from fakes.fake_api import Handler, all_not_implemented_api, make_client
 
 _BAD_BODIES: list[Handler] = [
@@ -69,3 +69,12 @@ async def test_call_site_json_non_json_200_is_error_body() -> None:
     assert ok is False
     assert payload["status"] == "invalid-response"
     assert "non-JSON body" in payload["message"]
+
+
+@pytest.mark.parametrize("findings", [{"0": {"fix_hint": "x"}}, {"a": 1}, "oops", 7])
+def test_map_check_result_non_list_findings_are_empty(findings: object) -> None:
+    payload = {"check": "dns", "target": "example.com", "status": "warn", "findings": findings}
+    result = map_check_result("dns_lookup", payload)
+    assert result.status == "warn"
+    assert result.result["findings"] == []
+    assert result.fix_hint is None

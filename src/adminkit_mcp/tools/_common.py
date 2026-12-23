@@ -18,9 +18,12 @@ def map_check_result(
 
     Uses the API-issued `report_url` (a shareable report link) when present; otherwise
     falls back to `fallback_report_url` (the tool's own public page), per plan row A16.
+    `findings` that is not a list (a malformed body) is treated as no findings.
     """
     status = payload.get("status", "error")
     findings = payload.get("findings", [])
+    if not isinstance(findings, list):
+        findings = []
     fix_hint = findings[0].get("fix_hint") if findings and isinstance(findings[0], dict) else None
     return ToolResponse(
         tool=tool,

@@ -221,7 +221,7 @@ async def test_explain_report_rejects_path_traversal_token_without_request() -> 
         assert calls == [], token
         assert site_calls == [], token
         assert result.status == "error", token
-        assert result.result["message"].startswith("Invalid report_token"), token
+        assert result.result["message"].startswith("Invalid report_id"), token
         assert "No request was sent" in result.result["message"]
         assert result.evidence == {}
         assert "explanation" not in result.result
@@ -257,3 +257,80 @@ async def test_explain_report_percent_encodes_token() -> None:
     assert result.status == "ok"
     assert seen == ["/v1/report/rpt_01H8%3Ax%2By%40z"]
     assert calls == ["GET /v1/report/rpt_01H8:x+y@z", "POST /v1/ai/explain"]
+
+
+async def test_explain_report_non_object_4xx_report_body_is_error_with_http_code() -> None:
+    api = make_client(
+        {("GET", "/v1/report/rpt_01H8"): lambda _r: httpx.Response(400, json=["bad"])},
+        base_url="https://api.adminkit.net",
+    )
+    client = AdminKitClient(api, all_not_implemented_api(base_url="https://adminkit.net"))
+    try:
+        result = await explain_report(client, "rpt_01H8")
+    finally:
+        await client.aclose()
+
+    assert result.status == "error"
+    assert isinstance(result.result["message"], str)
+    assert "HTTP 400" in result.result["message"]
+
+
+async def test_explain_report_4xx_without_detail_or_title_has_fallback_message() -> None:
+    api = make_client(
+        {("GET", "/v1/report/rpt_01H8"): json_handler(400, {"type": "about:blank"})},
+        base_url="https://api.adminkit.net",
+    )
+    client = AdminKitClient(api, all_not_implemented_api(base_url="https://adminkit.net"))
+    try:
+        result = await explain_report(client, "rpt_01H8")
+    finally:
+        await client.aclose()
+
+    assert result.status == "error"
+    assert result.result["message"] is not None
+    assert "HTTP 400" in result.result["message"]
+
+
+async def test_explain_report_non_object_4xx_explain_body_is_error_with_http_code() -> None:
+    report = check_result_payload(check="spf", target="example.com", status="ok", summary="All clear")
+    api = make_client(
+        {
+            ("GET", "/v1/report/rpt_01H8"): json_handler(200, report),
+            ("POST", "/v1/ai/explain"): lambda _r: httpx.Response(400, json=["bad"]),
+        },
+        base_url="https://api.adminkit.net",
+    )
+    client = AdminKitClient(api, all_not_implemented_api(base_url="https://adminkit.net"))
+    try:
+        result = await explain_report(client, "rpt_01H8")
+    finally:
+        await client.aclose()
+
+    assert result.status == "error"
+    assert "HTTP 400" in result.result["message"]
+
+
+async def test_explain_report_wording_uses_report_id_parameter_name() -> None:
+    """The MCP tool's parameter is `report_id` (server.py); nothing the agent sees may call it
+    `report_token`."""
+    api = make_client(
+        {
+            ("GET", "/v1/report/rpt_missing"): json_handler(
+                404, problem_payload(status=404, title="Not Found", detail="gone")
+            )
+        },
+        base_url="https://api.adminkit.net",
+    )
+    client = AdminKitClient(api, all_not_implemented_api(base_url="https://adminkit.net"))
+    try:
+        bad = await explain_report(client, "a/b")
+        missing = await explain_report(client, "rpt_missing")
+    finally:
+        await client.aclose()
+
+    for result in (bad, missing):
+        text = repr(result.to_dict())
+        assert "report_token" not in text
+        assert "token" not in result.result["message"].lower()
+    assert bad.result["message"].startswith("Invalid report_id")
+    assert "report_id" in (bad.fix_hint or "")

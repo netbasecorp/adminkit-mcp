@@ -6,7 +6,14 @@ import httpx
 
 from adminkit_mcp.client import AdminKitClient, ApiUnavailable
 from adminkit_mcp.envelope import ToolResponse
-from adminkit_mcp.tools._common import api_error_response, call_site_json, map_check_result, outage_response
+from adminkit_mcp.tools._common import (
+    api_error_response,
+    call_site_json,
+    json_object,
+    map_check_result,
+    outage_response,
+    unexpected_body_response,
+)
 
 TOOL = "dns_lookup"
 DNS_LOOKUP_PAGE = "https://adminkit.net/tools/dns-lookup/"
@@ -36,7 +43,10 @@ async def dns_lookup(client: AdminKitClient, name: str, type: str = "A") -> Tool
     except httpx.HTTPStatusError as exc:
         # e.g. a 422 for a name the platform refuses ("intranet", "foo_bar.example.com").
         return api_error_response(TOOL, exc.response, report_url=DNS_LOOKUP_PAGE)
-    return map_check_result(TOOL, resp.json(), fallback_report_url=DNS_LOOKUP_PAGE)
+    payload = json_object(resp)
+    if payload is None:
+        return unexpected_body_response(TOOL, what="The Check API", report_url=DNS_LOOKUP_PAGE)
+    return map_check_result(TOOL, payload, fallback_report_url=DNS_LOOKUP_PAGE)
 
 
 async def _from_site(client: AdminKitClient, name: str, record_type: str) -> ToolResponse:

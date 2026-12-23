@@ -14,7 +14,12 @@ import httpx
 from adminkit_mcp.client import AdminKitClient, ApiUnavailable
 from adminkit_mcp.envelope import ToolResponse
 from adminkit_mcp.probe.mcp_probe import probe_mcp_endpoint
-from adminkit_mcp.tools._common import api_error_response, map_check_result
+from adminkit_mcp.tools._common import (
+    api_error_response,
+    json_object,
+    map_check_result,
+    unexpected_body_response,
+)
 
 TOOL = "check_mcp_endpoint"
 MCP_CHECK_PAGE = "https://adminkit.net/tools/mcp-check/"
@@ -26,12 +31,18 @@ async def check_mcp_endpoint(client: AdminKitClient, url: str, allow_private: bo
             resp = await client.call_api(
                 "POST", "/v1/check/mcp-endpoint", json={"target": url, "options": {}}
             )
-            return map_check_result(TOOL, resp.json(), fallback_report_url=MCP_CHECK_PAGE)
         except ApiUnavailable:
             pass
         except httpx.HTTPStatusError as exc:
             # The API refused the target (e.g. 422): report that, do not probe it locally instead.
             return api_error_response(TOOL, exc.response, report_url=MCP_CHECK_PAGE)
+        else:
+            # A 2xx that is not a CheckResult (proxy page, JSON list) is an error, not a reason to
+            # probe the target locally instead.
+            payload = json_object(resp)
+            if payload is None:
+                return unexpected_body_response(TOOL, what="The Check API", report_url=MCP_CHECK_PAGE)
+            return map_check_result(TOOL, payload, fallback_report_url=MCP_CHECK_PAGE)
 
     # Never reuse `client`'s httpx clients here: they carry the AdminKit API key header,
     # which must not be sent to an arbitrary third-party URL being probed.

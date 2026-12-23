@@ -171,7 +171,10 @@ class AdminKitClient:
             headers={"User-Agent": USER_AGENT},
             timeout=settings.timeout_seconds,
         )
-        rate_limiter = RateLimiter(rate=settings.rate_limit_per_second, burst=settings.rate_limit_per_second)
+        # At least one token of burst: a bucket smaller than one token (rate < 1/s) never
+        # admits a request, so every call would wait forever.
+        rate = settings.rate_limit_per_second
+        rate_limiter = RateLimiter(rate=rate, burst=max(1.0, rate))
         return cls(api_client, site_client, rate_limiter=rate_limiter)
 
     @property

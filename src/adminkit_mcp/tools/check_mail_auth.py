@@ -17,9 +17,11 @@ from adminkit_mcp.envelope import ToolResponse, ToolStatus
 from adminkit_mcp.tools._common import (
     api_error_response,
     call_site_json,
+    json_object,
     map_check_result,
     outage_response,
     site_error_response,
+    unexpected_body_response,
 )
 
 TOOL = "check_mail_auth"
@@ -59,7 +61,10 @@ async def check_mail_auth(client: AdminKitClient, domain: str) -> ToolResponse:
         return await _from_site(client, domain)
     except httpx.HTTPStatusError as exc:
         return api_error_response(TOOL, exc.response, report_url=MAIL_AUTH_PAGE)
-    return map_check_result(TOOL, resp.json(), fallback_report_url=MAIL_AUTH_PAGE)
+    payload = json_object(resp)
+    if payload is None:
+        return unexpected_body_response(TOOL, what="The Check API", report_url=MAIL_AUTH_PAGE)
+    return map_check_result(TOOL, payload, fallback_report_url=MAIL_AUTH_PAGE)
 
 
 async def _from_site(client: AdminKitClient, domain: str) -> ToolResponse:

@@ -27,6 +27,7 @@ from adminkit_mcp.tools._common import rate_limited_response
 from adminkit_mcp.tools.check_domain import WHOIS_PAGE
 from adminkit_mcp.tools.check_domain import check_domain as _check_domain
 from adminkit_mcp.tools.check_ip import check_ip as _check_ip
+from adminkit_mcp.tools.check_ip import hosted_check_ip
 from adminkit_mcp.tools.check_mail_auth import MAIL_AUTH_PAGE
 from adminkit_mcp.tools.check_mail_auth import check_mail_auth as _check_mail_auth
 from adminkit_mcp.tools.check_mcp_endpoint import MCP_CHECK_PAGE
@@ -94,6 +95,9 @@ def build_server(client: AdminKitClient, *, settings: Settings | None = None) ->
     async def check_ip(ip: str | None = None) -> dict[str, Any]:
         """Check the caller's own public IP: ASN, geolocation hint, and whether it looks
         like a shared/CGNAT address. `ip` is reserved for a future verified lookup."""
+        if hosted_mode:
+            # The lookup would come from this server, not the caller: never report our own IP.
+            return hosted_check_ip().to_dict()
         return (await _check_ip(client, ip)).to_dict()
 
     @mcp.tool()

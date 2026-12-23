@@ -497,3 +497,42 @@ async def test_allowed_hosts_star_disables_host_check(monkeypatch: pytest.Monkey
 def test_allowed_hosts_default_when_env_blank(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ADMINKIT_MCP_ALLOWED_HOSTS", "  ")
     assert "mcp.adminkit.net" in Settings.from_env().hosted_allowed_hosts
+
+
+async def test_hosted_check_ip_refuses_instead_of_reporting_the_servers_ip() -> None:
+    """On `--http` the box itself would call `/v1/check/my-ip`, so the API (or site) would see the
+    hosted server's address, not the caller's. Hosted mode must say so and send no request, and
+    must not take the caller's IP from `X-Forwarded-For` either."""
+    calls: list[str] = []
+    site_calls: list[str] = []
+    api = make_recording_client(calls, {}, base_url="https://api.adminkit.net")
+    site = make_recording_client(site_calls, {}, base_url="https://adminkit.net")
+    client = AdminKitClient(api, site)
+    mcp = build_server(client, settings=for_hosted_http(Settings()))
+
+    try:
+        result = await mcp.call_tool("check_ip", {})
+        with_ip = await mcp.call_tool("check_ip", {"ip": "203.0.113.7"})
+    finally:
+        await client.aclose()
+    structured = cast("dict[str, Any]", result[1])  # type: ignore[index]
+
+    assert calls == [] and site_calls == [], "hosted check_ip must not look up the server's own IP"
+    assert structured["status"] == "skipped"
+    assert "ip" not in structured["result"]
+    message = structured["result"]["message"]
+    assert "cannot see" in message and "your" in message
+    assert structured["report_url"] == "https://adminkit.net/tools/my-ip/?utm_source=mcp"
+    assert cast("dict[str, Any]", with_ip[1])["status"] == "skipped"  # type: ignore[index]
+
+
+async def test_local_check_ip_still_calls_my_ip() -> None:
+    calls: list[str] = []
+    api = make_recording_client(calls, {}, base_url="https://api.adminkit.net")
+    client = AdminKitClient(api, all_not_implemented_api(base_url="https://adminkit.net"))
+    mcp = build_server(client, settings=Settings())
+    try:
+        await mcp.call_tool("check_ip", {})
+    finally:
+        await client.aclose()
+    assert calls == ["GET /v1/check/my-ip"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, replace
 
@@ -60,18 +61,19 @@ class Settings:
             site_base=os.environ.get("ADMINKIT_SITE_BASE", DEFAULT_SITE_BASE).rstrip("/"),
             api_key=os.environ.get("ADMINKIT_API_KEY") or None,
             timeout_seconds=float(os.environ.get("ADMINKIT_MCP_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS)),
-            rate_limit_per_second=float(
-                os.environ.get("ADMINKIT_MCP_RATE_LIMIT_PER_SECOND", DEFAULT_RATE_LIMIT_PER_SECOND)
+            rate_limit_per_second=_env_float(
+                "ADMINKIT_MCP_RATE_LIMIT_PER_SECOND", DEFAULT_RATE_LIMIT_PER_SECOND, minimum=0.0
             ),
             allow_private_targets=os.environ.get("ADMINKIT_MCP_ALLOW_PRIVATE", "").lower()
             in ("1", "true", "yes"),
-            hosted_rate_limit_per_minute=float(
-                os.environ.get(
-                    "ADMINKIT_MCP_HOSTED_RATE_LIMIT_PER_MINUTE", DEFAULT_HOSTED_RATE_LIMIT_PER_MINUTE
-                )
+            hosted_rate_limit_per_minute=_env_float(
+                "ADMINKIT_MCP_HOSTED_RATE_LIMIT_PER_MINUTE", DEFAULT_HOSTED_RATE_LIMIT_PER_MINUTE, minimum=0.0
             ),
-            hosted_rate_limit_burst=float(
-                os.environ.get("ADMINKIT_MCP_HOSTED_RATE_LIMIT_BURST", DEFAULT_HOSTED_RATE_LIMIT_BURST)
+            hosted_rate_limit_burst=_env_float(
+                "ADMINKIT_MCP_HOSTED_RATE_LIMIT_BURST",
+                DEFAULT_HOSTED_RATE_LIMIT_BURST,
+                minimum=1.0,
+                inclusive=True,
             ),
             hosted_max_body_bytes=int(
                 os.environ.get("ADMINKIT_MCP_HOSTED_MAX_BODY_BYTES", DEFAULT_HOSTED_MAX_BODY_BYTES)
@@ -79,6 +81,24 @@ class Settings:
             hosted_allowed_hosts=_parse_host_list(os.environ.get("ADMINKIT_MCP_ALLOWED_HOSTS", "")),
             hosted_trusted_proxies=parse_trusted_proxies(os.environ.get("ADMINKIT_MCP_TRUSTED_PROXIES", "")),
         )
+
+
+def _env_float(name: str, default: float, *, minimum: float, inclusive: bool = False) -> float:
+    """A finite float from env var `name` (or `default` when unset/blank) that is above `minimum`
+    (or at least `minimum` when `inclusive`). Anything else raises `ValueError` naming the
+    variable, so a rate limit that could never admit a request (a 0/negative rate, a burst
+    under one token) stops the server at startup instead of hanging or refusing every call."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    bound = f">= {minimum:g}" if inclusive else f"> {minimum:g}"
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a number {bound}, got {raw!r}") from None
+    if not math.isfinite(value) or value < minimum or (value == minimum and not inclusive):
+        raise ValueError(f"{name} must be a finite number {bound}, got {raw!r}")
+    return value
 
 
 def _parse_host_list(raw: str) -> tuple[str, ...]:

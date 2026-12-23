@@ -14,14 +14,14 @@ Two real calls, in order, both live on main:
 call "work" anonymously). Every failure mode below is mapped to an honest `ToolResponse`; this
 tool never fabricates or partially returns an explanation.
 
-`report_token` is validated locally (`validate_path_segment`) and percent-encoded into the path,
-so a token such as `../../v1/account/keys` can never redirect the authenticated GET to another
-API route; a bad token is refused without any request.
+`report_id` (the share-link token; the MCP tool's argument name, so every message the agent sees
+says `report_id`) is validated locally (`validate_path_segment`) and percent-encoded into the
+path, so a value such as `../../v1/account/keys` can never redirect the authenticated GET to
+another API route; a bad value is refused without any request.
 """
 
 from __future__ import annotations
 
-from typing import Any
 from urllib.parse import quote
 
 import httpx
@@ -31,34 +31,37 @@ from adminkit_mcp.client import (
     ApiOutage,
     ApiRateLimited,
     ApiUnavailable,
+    problem_detail,
     retry_after_seconds,
 )
 from adminkit_mcp.envelope import ToolResponse, not_available_yet
 from adminkit_mcp.tools._common import (
+    json_object,
     rate_limit_fix_hint,
     rate_limited_response,
+    unexpected_body_response,
     validate_path_segment,
     with_retry_wait,
 )
 
 TOOL = "explain_report"
 DEFAULT_PAGE = "https://adminkit.net/"
-MAX_REPORT_TOKEN_LENGTH = 128
+MAX_REPORT_ID_LENGTH = 128
 
 
-async def explain_report(client: AdminKitClient, report_token: str) -> ToolResponse:
-    problem = validate_path_segment("report_token", report_token, max_length=MAX_REPORT_TOKEN_LENGTH)
+async def explain_report(client: AdminKitClient, report_id: str) -> ToolResponse:
+    problem = validate_path_segment("report_id", report_id, max_length=MAX_REPORT_ID_LENGTH)
     if problem is not None:
         return ToolResponse(
             tool=TOOL,
             status="error",
-            result={"message": f"Invalid report_token: {problem} No request was sent."},
-            fix_hint="Use the token from a shared report link (the last part of "
-            "https://api.adminkit.net/v1/report/<token>).",
+            result={"message": f"Invalid report_id: {problem} No request was sent."},
+            fix_hint="Use the report_id from a shared report link (the last part of "
+            "https://api.adminkit.net/v1/report/<report_id>).",
             report_url=DEFAULT_PAGE,
         )
     try:
-        report_resp = await client.call_api("GET", f"/v1/report/{quote(report_token, safe='')}")
+        report_resp = await client.call_api("GET", f"/v1/report/{quote(report_id, safe='')}")
     except ApiOutage:
         return ToolResponse(
             tool=TOOL,
@@ -72,7 +75,7 @@ async def explain_report(client: AdminKitClient, report_token: str) -> ToolRespo
             tool=TOOL,
             status="not_available",
             result={
-                "message": f"No saved report for token {report_token!r} (unknown or expired share link)."
+                "message": f"No saved report for report_id {report_id!r} (unknown or expired share link)."
             },
             fix_hint="Share links expire after 30 days; re-run the check with sharing enabled "
             "to get a new one.",
@@ -80,13 +83,19 @@ async def explain_report(client: AdminKitClient, report_token: str) -> ToolRespo
     except ApiRateLimited as exc:
         return rate_limited_response(TOOL, exc)
     except httpx.HTTPStatusError as exc:
+        code = exc.response.status_code
         return ToolResponse(
             tool=TOOL,
             status="error",
-            result={"message": _problem_detail(exc.response)},
+            result={
+                "message": problem_detail(exc.response)
+                or f"The report API rejected the request (HTTP {code})."
+            },
         )
 
-    check_result = report_resp.json()
+    check_result = json_object(report_resp)
+    if check_result is None:
+        return unexpected_body_response(TOOL, what="The report API", report_url=DEFAULT_PAGE)
     report_url = check_result.get("report_url")
 
     try:
@@ -111,7 +120,11 @@ async def explain_report(client: AdminKitClient, report_token: str) -> ToolRespo
     except httpx.HTTPStatusError as exc:
         return _map_explain_error(exc.response, report_url)
 
-    payload = explain_resp.json()
+    payload = json_object(explain_resp)
+    if payload is None:
+        return unexpected_body_response(
+            TOOL, what="The AI explain API", report_url=report_url or DEFAULT_PAGE
+        )
     return ToolResponse(
         tool=TOOL,
         status="ok",
@@ -128,7 +141,7 @@ async def explain_report(client: AdminKitClient, report_token: str) -> ToolRespo
 
 
 def _map_explain_error(response: httpx.Response, report_url: str | None) -> ToolResponse:
-    detail = _problem_detail(response)
+    detail = problem_detail(response)
     report_url = report_url or DEFAULT_PAGE
 
     if response.status_code == 503:
@@ -178,12 +191,3 @@ def _map_explain_error(response: httpx.Response, report_url: str | None) -> Tool
         result={"message": detail or f"AI explanation request failed (HTTP {response.status_code})."},
         report_url=report_url,
     )
-
-
-def _problem_detail(response: httpx.Response) -> str | None:
-    try:
-        payload: dict[str, Any] = response.json()
-    except ValueError:
-        return None
-    detail = payload.get("detail") or payload.get("title")
-    return str(detail) if detail else None

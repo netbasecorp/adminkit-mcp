@@ -79,7 +79,11 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
 
-    settings = Settings.from_env()
+    try:
+        settings = Settings.from_env()
+    except ValueError as exc:
+        print(f"adminkit-mcp: invalid configuration: {exc}", file=sys.stderr)  # noqa: T201
+        return 2
     if args.allow_private:
         settings = replace(settings, allow_private_targets=True)
     if args.http:
