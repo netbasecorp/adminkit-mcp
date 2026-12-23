@@ -58,7 +58,33 @@ async def run_check(
         return None
     except httpx.HTTPStatusError as exc:
         return api_error_response(tool, exc.response, report_url=fallback_report_url)
-    return map_check_result(tool, resp.json(), fallback_report_url=fallback_report_url)
+    payload = json_object(resp)
+    if payload is None:
+        return unexpected_body_response(tool, what="The Check API", report_url=fallback_report_url)
+    return map_check_result(tool, payload, fallback_report_url=fallback_report_url)
+
+
+def json_object(response: httpx.Response) -> dict[str, Any] | None:
+    """The JSON object body of a 2xx response, or None when it is not JSON (e.g. a proxy/CDN
+    HTML page) or not an object, so callers can answer the standard error envelope instead of
+    letting `JSONDecodeError`/`AttributeError` escape."""
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def unexpected_body_response(tool: str, *, what: str, report_url: str | None = None) -> ToolResponse:
+    """Envelope for a 2xx answer whose body is not a JSON object (`json_object` returned None)."""
+    message = f"{what} returned an unexpected response body."
+    return ToolResponse(
+        tool=tool,
+        status="error",
+        result={"message": message},
+        fix_hint="Retry shortly; if it persists, use the public tool page.",
+        report_url=report_url,
+    )
 
 
 def api_error_response(tool: str, response: httpx.Response, *, report_url: str | None = None) -> ToolResponse:
@@ -157,7 +183,8 @@ async def call_site_json(
     """GETs a site function and returns `(payload, ok)`: the JSON body and whether it was a
     2xx answer. A 4xx/5xx with a JSON error body (`site_error_body`) is returned with
     `ok=False`, and a 4xx without one as a synthetic `{"status": "http-error", "message": ...}`
-    body, so no raw `httpx.HTTPStatusError` escapes. Returns None for an outage (transport
+    body, so no raw `httpx.HTTPStatusError` escapes; a 2xx with a non-JSON body is a synthetic
+    `{"status": "invalid-response", ...}` body with `ok=False`. Returns None for an outage (transport
     error, or a 5xx without a JSON error body). A 429 still raises `ApiRateLimited`."""
     try:
         resp = await client.call_site(path, params=params)
@@ -172,7 +199,13 @@ async def call_site_json(
             code = exc.response.status_code
             body = {"status": "http-error", "message": f"The AdminKit site answered HTTP {code} for {path}."}
         return body, False
-    payload = resp.json()
+    try:
+        payload = resp.json()
+    except ValueError:
+        return {
+            "status": "invalid-response",
+            "message": f"The AdminKit site answered {path} with a non-JSON body.",
+        }, False
     return (payload if isinstance(payload, dict) else {}), True
 
 
@@ -266,7 +299,9 @@ async def call_tools_api(
             },
             report_url=report_url,
         )
-    payload: dict[str, Any] = resp.json()
+    payload = json_object(resp)
+    if payload is None:
+        return unexpected_body_response(tool, what=f"/v1/tools/{path}", report_url=report_url)
     return payload
 
 

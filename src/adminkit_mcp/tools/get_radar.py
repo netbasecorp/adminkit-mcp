@@ -11,8 +11,11 @@ isn't shipped.
 
 from __future__ import annotations
 
-from adminkit_mcp.client import AdminKitClient, ApiUnavailable
+import httpx
+
+from adminkit_mcp.client import AdminKitClient, ApiRateLimited, ApiUnavailable
 from adminkit_mcp.envelope import ToolResponse, not_available_yet
+from adminkit_mcp.tools._common import api_error_response, json_object, unexpected_body_response
 
 TOOL = "get_radar"
 RADAR_PAGE = "https://adminkit.net/radar/"
@@ -44,7 +47,13 @@ async def get_radar(client: AdminKitClient, protocol: str | None = None) -> Tool
             report_url=RADAR_PAGE,
             detail=f"Radar trend data for {protocol} could not be reached on the public API right now.",
         )
-    payload = resp.json()
+    except ApiRateLimited:
+        raise  # surfaced as the standard rate-limited envelope by server.py
+    except httpx.HTTPStatusError as exc:
+        return api_error_response(TOOL, exc.response, report_url=RADAR_PAGE)
+    payload = json_object(resp)
+    if payload is None:
+        return unexpected_body_response(TOOL, what="The Radar API", report_url=RADAR_PAGE)
     return ToolResponse(
         tool=TOOL,
         status="ok",
