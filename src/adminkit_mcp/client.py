@@ -7,6 +7,7 @@ tool output.
 from __future__ import annotations
 
 import math
+import re
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from types import TracebackType
@@ -90,11 +91,19 @@ def retry_after_seconds(response: httpx.Response, *, now: datetime | None = None
     return _delta_seconds(response.headers.get("RateLimit-Reset"))
 
 
+# Longest accepted delta-seconds value (same cap as the Python SDK's `_parsing._MAX_DIGITS`):
+# fits an int64, rejects absurd waits, and keeps `int()` far below Python's 4300-digit
+# conversion limit, which raises ValueError.
+_MAX_DIGITS = 18
+_DELTA_SECONDS = re.compile(rf"[0-9]{{1,{_MAX_DIGITS}}}")
+
+
 def _delta_seconds(raw: str | None) -> int | None:
+    """`raw` (surrounding whitespace ignored) as 1-18 ASCII digits, else None."""
     if raw is None:
         return None
     value = raw.strip()
-    return int(value) if value.isascii() and value.isdigit() else None
+    return int(value) if _DELTA_SECONDS.fullmatch(value) else None
 
 
 def _retry_after_header(raw: str | None, *, now: datetime | None) -> int | None:
@@ -138,6 +147,25 @@ def problem_detail(response: httpx.Response) -> str | None:
         return None
     detail = payload.get("detail") or payload.get("title")
     return str(detail) if detail else None
+
+
+_MAX_ERROR_DETAIL = 200
+
+
+def error_detail(response: httpx.Response) -> str:
+    """Agent-safe text for an error response: the problem+json string `detail` (else `title`),
+    truncated, or a fixed "AdminKit API returned HTTP <code>" message. The raw body is never
+    used, so a CDN/proxy HTML error page is not echoed into a tool result."""
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict):
+        for key in ("detail", "title"):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()[:_MAX_ERROR_DETAIL]
+    return f"AdminKit API returned HTTP {response.status_code}"
 
 
 class AdminKitClient:
@@ -208,11 +236,11 @@ class AdminKitClient:
         except httpx.TransportError as exc:
             raise ApiOutage(0, type(exc).__name__) from exc
         if response.status_code in (404, 501):
-            raise ApiUnavailable(response.status_code, response.text[:200])
+            raise ApiUnavailable(response.status_code, error_detail(response))
         if response.status_code == 429:
             raise ApiRateLimited(response)
         if response.status_code >= 500:
-            raise ApiOutage(response.status_code, response.text[:200], response=response)
+            raise ApiOutage(response.status_code, error_detail(response), response=response)
         response.raise_for_status()
         return response
 
@@ -229,6 +257,6 @@ class AdminKitClient:
         if response.status_code == 429:
             raise ApiRateLimited(response)
         if response.status_code >= 500:
-            raise ApiOutage(response.status_code, response.text[:200], response=response)
+            raise ApiOutage(response.status_code, error_detail(response), response=response)
         response.raise_for_status()
         return response
