@@ -49,14 +49,32 @@ outputs:
 runs:
   using: "composite"
   steps:
-    - name: Set up Python
+    # Python 3.12 is installed for this action only: update-environment: false keeps setup-python
+    # from touching PATH/pythonLocation, so the caller's later steps keep the job's own Python.
+    - name: Set up Python (private to this action)
+      id: python
       uses: actions/setup-python@v5
       with:
         python-version: "3.12"
+        update-environment: false
 
-    - name: Install adminkit-mcp (pinned to this action's own git ref)
+    # adminkit-mcp and its dependencies go into a private venv under $RUNNER_TEMP, never into the
+    # job's Python or onto PATH. The venv interpreter path is passed to the scan step as an output.
+    - name: Install adminkit-mcp into a private venv (pinned to this action's own git ref)
+      id: install
       shell: bash
-      run: pip install "$GITHUB_ACTION_PATH/../../mcp"
+      env:
+        SETUP_PYTHON: ${{ steps.python.outputs.python-path }}
+      run: |
+        venv="$RUNNER_TEMP/adminkit-action-venv"
+        "$SETUP_PYTHON" -m venv --clear "$venv"
+        if [ -x "$venv/bin/python" ]; then
+          venv_python="$venv/bin/python"
+        else
+          venv_python="$venv/Scripts/python.exe"
+        fi
+        "$venv_python" -m pip install --disable-pip-version-check --quiet "$GITHUB_ACTION_PATH/../../mcp"
+        echo "python=$venv_python" >> "$GITHUB_OUTPUT"
 
     - name: Scan MCP endpoint
       id: scan
@@ -70,9 +88,10 @@ runs:
         INPUT_FAIL_ON: ${{ inputs.fail-on }}
         INPUT_ALLOW_PRIVATE: ${{ inputs.allow-private }}
         INPUT_TIMEOUT_SECONDS: ${{ inputs.timeout-seconds }}
+        ADMINKIT_ACTION_PYTHON: ${{ steps.install.outputs.python }}
       run: |
         set -- --url "$INPUT_URL" --fail-on "$INPUT_FAIL_ON" --timeout-seconds "$INPUT_TIMEOUT_SECONDS"
         if [ "$INPUT_ALLOW_PRIVATE" = "true" ]; then
           set -- "$@" --allow-private
         fi
-        python "$GITHUB_ACTION_PATH/scan.py" "$@"
+        "$ADMINKIT_ACTION_PYTHON" "$GITHUB_ACTION_PATH/scan.py" "$@"

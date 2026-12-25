@@ -92,13 +92,13 @@ def check(cond: bool, msg: str) -> None:
         raise AssertionError(msg)
 
 
-def scan_step_env_and_script() -> tuple[dict[str, str], str]:
-    """Extracts the `env:` mapping and the `run: |` script of the `id: scan` step from action.yml.
+def scan_step_env_and_script(step_id: str = "scan") -> tuple[dict[str, str], str]:
+    """Extracts the `env:` mapping and the `run: |` script of the `id: <step_id>` step from action.yml.
 
     Line-based on purpose (this test venv has no YAML parser): it only needs the block-scalar and
     flat-mapping shapes action.yml actually uses."""
     lines = ACTION_YML.read_text().splitlines()
-    start = next(i for i, line in enumerate(lines) if line.strip() == "id: scan")
+    start = next(i for i, line in enumerate(lines) if line.strip() == f"id: {step_id}")
     step_indent = len(lines[start]) - len(lines[start].lstrip())
     env: dict[str, str] = {}
     script: list[str] = []
@@ -130,19 +130,36 @@ def scan_step_env_and_script() -> tuple[dict[str, str], str]:
     return env, "\n".join(script) + "\n"
 
 
-def render_expressions(text: str, inputs: dict[str, str]) -> str:
+def render_expressions(
+    text: str, inputs: dict[str, str], step_outputs: dict[str, str] | None = None
+) -> str:
     """What the Actions runner does before a step starts: textually replace every
-    `${{ inputs.<name> }}` / `${{ github.action_path }}` with its value, no quoting."""
+    `${{ inputs.<name> }}` / `${{ steps.<id>.outputs.<name> }}` / `${{ github.action_path }}`
+    with its value, no quoting. `step_outputs` is keyed "<id>.<name>"."""
 
     def sub(match: re.Match[str]) -> str:
         expr = match.group(1)
         if expr.startswith("inputs."):
             return inputs[expr.removeprefix("inputs.")]
+        if expr.startswith("steps.") and ".outputs." in expr:
+            step, _, name = expr.removeprefix("steps.").partition(".outputs.")
+            return (step_outputs or {})[f"{step}.{name}"]
         if expr == "github.action_path":
             return str(ACTION_DIR)
-        raise AssertionError(f"unexpected expression in scan step: {expr}")
+        raise AssertionError(f"unexpected expression in action step: {expr}")
 
     return re.sub(r"\$\{\{\s*([^}]+?)\s*\}\}", sub, text)
+
+
+def write_argv_shim(path: Path, log: Path) -> Path:
+    """An executable stand-in for an interpreter that only records its argv (as JSON) to `log`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        f"#!{sys.executable}\nimport json, sys\n"
+        f"open({str(log)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+    )
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return path
 
 
 def test_scan_step_does_not_execute_shell_in_inputs() -> None:
@@ -163,20 +180,18 @@ def test_scan_step_does_not_execute_shell_in_inputs() -> None:
         env_block, script = scan_step_env_and_script()
 
         argv_log = tmp_path / "argv.json"
+        venv_python = write_argv_shim(tmp_path / "venv" / "bin" / "python", argv_log)
+        # A bare `python` on PATH is the caller's job Python; the scan step must not use it.
+        path_python_log = tmp_path / "path-python.json"
         shim_dir = tmp_path / "bin"
-        shim_dir.mkdir()
-        shim = shim_dir / "python"
-        shim.write_text(
-            f"#!{sys.executable}\nimport json, sys\n"
-            f"open({str(argv_log)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
-        )
-        shim.chmod(shim.stat().st_mode | stat.S_IXUSR)
+        write_argv_shim(shim_dir / "python", path_python_log)
+        step_outputs = {"install.python": str(venv_python)}
 
         env = {
             "PATH": f"{shim_dir}{os.pathsep}{os.environ.get('PATH', '')}",
             "GITHUB_ACTION_PATH": str(ACTION_DIR),
         }
-        env.update({k: render_expressions(v, inputs) for k, v in env_block.items()})
+        env.update({k: render_expressions(v, inputs, step_outputs) for k, v in env_block.items()})
         bash = shutil.which("bash")
         check(bash is not None, "bash is required for this test")
         proc = subprocess.run(  # noqa: S603 -- local bash on the action's own script, shimmed python
@@ -188,6 +203,7 @@ def test_scan_step_does_not_execute_shell_in_inputs() -> None:
         )
         check(not marker.exists(), "injected shell command ran: marker file was created")
         check(proc.returncode == 0, f"scan step script failed: {proc.stderr}")
+        check(not path_python_log.exists(), "scan step must run the private venv python, not PATH python")
         check("${{" not in script, "scan step run: script must not interpolate ${{ }} expressions")
         argv = json.loads(argv_log.read_text())
         check(
@@ -650,8 +666,129 @@ def test_action_survives_non_string_tool_names() -> None:
     check(outputs.get("score", "") != "", "score must be written")
 
 
+def action_step_block(name_prefix: str) -> str:
+    """Raw text of the action.yml step whose `- name:` starts with `name_prefix`."""
+    lines = ACTION_YML.read_text().splitlines()
+    start = next(i for i, line in enumerate(lines) if line.strip().startswith(f"- name: {name_prefix}"))
+    end = next(
+        (i for i in range(start + 1, len(lines)) if lines[i].strip().startswith("- name:")), len(lines)
+    )
+    return "\n".join(lines[start:end])
+
+
+def test_setup_python_does_not_update_job_environment() -> None:
+    """setup-python must not put its Python 3.12 on the caller's PATH: update-environment: false,
+    and the interpreter is reached only through its python-path output."""
+    block = action_step_block("Set up Python")
+    check("uses: actions/setup-python@" in block, f"setup-python step not found: {block}")
+    check(
+        re.search(r"^\s*update-environment:\s*false\s*$", block, re.MULTILINE) is not None,
+        f"setup-python must set update-environment: false, got:\n{block}",
+    )
+    check("id: python" in block, "setup-python step needs id: python for its python-path output")
+    install_env, _ = scan_step_env_and_script("install")
+    check(
+        install_env.get("SETUP_PYTHON") == "${{ steps.python.outputs.python-path }}",
+        f"install step must take the interpreter from python-path via env, got {install_env}",
+    )
+    text = ACTION_YML.read_text()
+    check(
+        re.search(r"^\s*run:\s*pip\b", text, re.MULTILINE) is None,
+        "no step may run a bare `pip install` into the job's Python",
+    )
+
+
+def test_install_step_uses_private_venv_under_runner_temp() -> None:
+    """Runs the install step's real `run:` script under bash with shimmed interpreters: it must
+    create a venv under $RUNNER_TEMP with the setup-python interpreter, pip-install this repo's mcp/
+    with the venv's own python, report that python as the `python` output, and never touch the
+    job's PATH or env files (GITHUB_PATH / GITHUB_ENV)."""
+    env_block, script = scan_step_env_and_script("install")
+    check("${{" not in script, "install step run: script must not interpolate ${{ }} expressions")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        runner_temp = tmp_path / "runner-temp"
+        runner_temp.mkdir()
+        venv_dir = runner_temp / "adminkit-action-venv"
+        venv_log = tmp_path / "setup-python.json"
+        pip_log = tmp_path / "venv-python.json"
+        # Fake setup-python interpreter: on `-m venv --clear DIR` it creates DIR/bin/python, itself
+        # a shim recording the pip-install argv. No real venv, no package index access.
+        setup_python = tmp_path / "toolcache" / "python3.12"
+        setup_python.parent.mkdir()
+        venv_python_src = (
+            f"#!{sys.executable}\nimport json, sys\n"
+            f"open({str(pip_log)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+        )
+        setup_python.write_text(
+            f"#!{sys.executable}\nimport json, os, sys\n"
+            f"open({str(venv_log)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+            "bin_dir = os.path.join(sys.argv[-1], 'bin')\n"
+            "os.makedirs(bin_dir, exist_ok=True)\n"
+            "py = os.path.join(bin_dir, 'python')\n"
+            f"open(py, 'w').write({venv_python_src!r})\n"
+            "os.chmod(py, 0o755)\n"
+        )
+        setup_python.chmod(setup_python.stat().st_mode | stat.S_IXUSR)
+        # Bare pip/python on PATH stand for the caller's job Python; they must stay unused.
+        path_log = tmp_path / "path-tools.json"
+        shim_dir = tmp_path / "bin"
+        for tool in ("python", "python3", "pip", "pip3"):
+            write_argv_shim(shim_dir / tool, path_log)
+        output_file = tmp_path / "output.txt"
+        gh_path_file = tmp_path / "path.txt"
+        gh_env_file = tmp_path / "env.txt"
+        for f in (output_file, gh_path_file, gh_env_file):
+            f.write_text("")
+
+        path_before = f"{shim_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+        env = {
+            "PATH": path_before,
+            "GITHUB_ACTION_PATH": str(ACTION_DIR),
+            "RUNNER_TEMP": str(runner_temp),
+            "GITHUB_OUTPUT": str(output_file),
+            "GITHUB_PATH": str(gh_path_file),
+            "GITHUB_ENV": str(gh_env_file),
+        }
+        outputs = {"python.python-path": str(setup_python)}
+        env.update({k: render_expressions(v, {}, outputs) for k, v in env_block.items()})
+        bash = shutil.which("bash")
+        check(bash is not None, "bash is required for this test")
+        proc = subprocess.run(  # noqa: S603 -- local bash on the action's own script, shimmed python
+            [str(bash), "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        check(proc.returncode == 0, f"install step script failed: {proc.stderr}")
+        check(
+            json.loads(venv_log.read_text()) == ["-m", "venv", "--clear", str(venv_dir)],
+            f"venv must be created under $RUNNER_TEMP by the setup-python interpreter: {venv_log.read_text()}",
+        )
+        pip_argv = json.loads(pip_log.read_text())
+        check(
+            pip_argv[:3] == ["-m", "pip", "install"]
+            and pip_argv[-1] == f"{ACTION_DIR}/../../mcp",
+            f"mcp/ must be pip-installed by the venv's own python: {pip_argv}",
+        )
+        check(not path_log.exists(), f"PATH python/pip must not be used: {path_log}")
+        check(
+            output_file.read_text() == f"python={venv_dir}/bin/python\n",
+            f"install step must output the venv python: {output_file.read_text()!r}",
+        )
+        check(gh_path_file.read_text() == "", "install step must not add anything to GITHUB_PATH")
+        check(gh_env_file.read_text() == "", "install step must not export anything via GITHUB_ENV")
+        check(
+            str(venv_dir) not in path_before and "adminkit-action-venv" not in proc.stdout,
+            "venv must not be put on PATH",
+        )
+
+
 def main() -> int:
     test_scan_step_does_not_execute_shell_in_inputs()
+    test_setup_python_does_not_update_job_environment()
+    test_install_step_uses_private_venv_under_runner_temp()
     test_warn_only_target()
     test_critical_target()
     test_unreachable_target_always_fails()
