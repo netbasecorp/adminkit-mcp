@@ -9,8 +9,11 @@ Desktop, CI) does not:
   though most tools only forward the target to the live Check API rather than contacting it
   directly, a public anonymous endpoint must never be usable to point *any* check at an
   internal network. The argument is normalised first (whitespace, trailing dots, scheme, port,
-  path, IPv6 brackets) and the check fails closed: an argument that does not parse to a host,
-  or (for tools that connect to the target) a name that does not resolve, is refused too;
+  path, IPv6 brackets) and the check fails closed: an argument that does not parse to a host
+  unambiguously (userinfo "@", a backslash, inner whitespace), a reverse-DNS name under a
+  private prefix, or (for tools that connect to the target) a name that does not resolve, is
+  refused too. Only the normalised host (or URL rebuilt from its parsed parts) is forwarded,
+  never the raw argument, so the Check API cannot read a different host out of it;
 - a client IP taken from `CF-Connecting-IP` / `X-Forwarded-For` only when the TCP peer is a
   configured trusted proxy (`ADMINKIT_MCP_TRUSTED_PROXIES`, see `client_ip.py`): behind
   cloudflared + Docker's port publish every caller's peer is the bridge gateway, which would
@@ -39,8 +42,32 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from adminkit_mcp.client_ip import ClientIpPolicy
 from adminkit_mcp.config import Settings
 from adminkit_mcp.envelope import ToolResponse
-from adminkit_mcp.probe.targets import classify_hosted_target
+from adminkit_mcp.probe.targets import classify_hosted_target, normalize_target_url
 from adminkit_mcp.ratelimit import PerClientRateLimiter
+
+
+async def vet_hosted_target(
+    tool: str,
+    host_or_url: str,
+    *,
+    report_url: str | None,
+    is_url: bool = False,
+    require_resolvable: bool = True,
+) -> tuple[ToolResponse | None, str]:
+    """`refuse_private_target`, plus the value to forward when the call may proceed: the
+    normalised host, or with `is_url` the URL rebuilt from its parsed parts around that host.
+    Hosted tools forward this instead of the raw argument. The value is "" when refused."""
+    refused, host = await _refusal(
+        tool, host_or_url, report_url=report_url, require_resolvable=require_resolvable
+    )
+    if refused is not None or host is None:
+        return refused, ""
+    if is_url:
+        url = normalize_target_url(host_or_url)
+        if url is None:  # e.g. a bare IPv6 literal: a host, but no URL to rebuild
+            return _skipped(tool, _invalid_message(host_or_url), report_url), ""
+        return None, url
+    return None, host
 
 
 async def refuse_private_target(
@@ -61,21 +88,20 @@ async def refuse_private_target(
     no address, so an unresolvable name is let through there; tools that connect to the
     target refuse it."""
     del is_url  # normalisation strips the scheme/path whether or not the caller says URL
-    verdict, host = await classify_hosted_target(host_or_url)
-    if verdict == "public" or (verdict == "unresolvable" and not require_resolvable):
-        return None
-    if verdict == "private":
-        message = f"The public hosted endpoint refuses to target private/loopback host {host!r}."
-    elif verdict == "unresolvable":
-        message = (
-            f"The public hosted endpoint refuses to target {host!r}: it does not resolve to any "
-            "address, so it cannot be verified as public."
-        )
-    else:
-        message = (
-            f"The public hosted endpoint refuses target {host_or_url.strip()!r}: it is not a "
-            "valid hostname, IP address or URL."
-        )
+    refused, _host = await _refusal(
+        tool, host_or_url, report_url=report_url, require_resolvable=require_resolvable
+    )
+    return refused
+
+
+def _invalid_message(host_or_url: str) -> str:
+    return (
+        f"The public hosted endpoint refuses target {host_or_url.strip()!r}: it is not a "
+        "valid hostname, IP address or URL."
+    )
+
+
+def _skipped(tool: str, message: str, report_url: str | None) -> ToolResponse:
     return ToolResponse(
         tool=tool,
         status="skipped",
@@ -85,6 +111,24 @@ async def refuse_private_target(
         },
         report_url=report_url,
     )
+
+
+async def _refusal(
+    tool: str, host_or_url: str, *, report_url: str | None, require_resolvable: bool
+) -> tuple[ToolResponse | None, str | None]:
+    verdict, host = await classify_hosted_target(host_or_url)
+    if verdict == "public" or (verdict == "unresolvable" and not require_resolvable):
+        return None, host
+    if verdict == "private":
+        message = f"The public hosted endpoint refuses to target private/loopback host {host!r}."
+    elif verdict == "unresolvable":
+        message = (
+            f"The public hosted endpoint refuses to target {host!r}: it does not resolve to any "
+            "address, so it cannot be verified as public."
+        )
+    else:
+        message = _invalid_message(host_or_url)
+    return _skipped(tool, message, report_url), host
 
 
 def client_rate_limit_key(client_ip: str) -> str:
@@ -196,4 +240,5 @@ __all__ = [
     "hosted_transport_security",
     "refuse_private_target",
     "scope_client_ip",
+    "vet_hosted_target",
 ]

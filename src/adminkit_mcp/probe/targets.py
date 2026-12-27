@@ -19,7 +19,7 @@ import ipaddress
 import re
 from collections.abc import Iterable
 from typing import Any, Literal
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit, urlunsplit
 
 import httpcore
 import httpx
@@ -107,14 +107,22 @@ def _parse_ip(host: str) -> IPAddress | None:
         return None
 
 
+# Upper bound on one getaddrinfo call. A slow (or deliberately stalling) authoritative server
+# would otherwise hold the caller, and the executor thread, for the system resolver's full retry
+# schedule; past this the name is treated as unresolvable (OSError), which hosted callers refuse.
+RESOLVE_TIMEOUT_SECONDS = 3.0
+
+
 async def _resolve(host: str) -> list[str]:
     loop = asyncio.get_running_loop()
     try:
-        infos = await loop.getaddrinfo(host, None)
+        infos = await asyncio.wait_for(loop.getaddrinfo(host, None), RESOLVE_TIMEOUT_SECONDS)
     except UnicodeError as exc:
         # The IDNA codec getaddrinfo encodes `host` with rejects empty or over-long labels
         # ("a..b") before any lookup; that is an unresolvable name, like any other OSError.
         raise OSError(f"invalid hostname {host!r}: {exc}") from exc
+    except TimeoutError as exc:
+        raise OSError(f"resolving {host!r} timed out after {RESOLVE_TIMEOUT_SECONDS:g} s") from exc
     return list(dict.fromkeys(str(info[4][0]) for info in infos))
 
 
@@ -142,39 +150,125 @@ _NUMERIC_LABEL_RE = re.compile(r"^(?:\d+|0x[0-9a-f]*)$")
 HostedTargetVerdict = Literal["public", "private", "invalid", "unresolvable"]
 
 
-def normalize_target_host(value: str) -> str | None:
-    """Reduces a user-supplied host/URL argument to the bare host it names, or `None` if it
-    does not name one: strips surrounding whitespace, any `scheme://`, userinfo, port, path,
-    query, IPv6 brackets, trailing dots, and lowercases. IP literals come back in canonical
-    form (`ipaddress` string), hostnames only if every label is syntactically valid."""
+# Characters allowed in the authority (host[:port]) of a hosted target: DNS label characters,
+# IPv6 brackets and colons. Anything else ("@" userinfo, "\\", "%", whitespace) is where URL
+# parsers disagree: urlsplit reads "//127.0.0.1\\@example.com" as host example.com, a WHATWG
+# parser (which treats "\\" as "/") as host 127.0.0.1.
+_AUTHORITY_RE = re.compile(r"^[A-Za-z0-9._\-\[\]:]+$")
+# Never valid anywhere in a hosted target argument, path and query included.
+_FORBIDDEN_TARGET_CHARS = frozenset("\\@")
+
+
+def _split_target(value: str) -> tuple[SplitResult, str] | None:
+    """Parses a host / host:port / URL argument, returning the split parts and the normalised
+    host, or `None` when the argument is malformed or ambiguous: whitespace or control
+    characters inside it, a backslash or "@" anywhere, or an authority with characters outside
+    host[:port]."""
     text = value.strip()
     if not text:
         return None
     # urlsplit silently deletes tab/CR/LF anywhere in the input ("a\n.example.com" would
     # come back as "a.example.com"); a host argument containing them is malformed, not a host.
-    if any(ch in text for ch in "\t\r\n"):
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
         return None
-    ip = _parse_ip(text.rstrip("."))
-    if ip is not None:
-        return str(ip)
+    if any(ch in _FORBIDDEN_TARGET_CHARS for ch in text):
+        return None
     try:
         parts = urlsplit(text if "://" in text else "//" + text)
         host = parts.hostname
         parts.port  # noqa: B018 -- raises ValueError on a malformed port
     except ValueError:
         return None
-    if not host:
+    if not host or not _AUTHORITY_RE.fullmatch(parts.netloc):
         return None
     host = host.rstrip(".")
     ip = _parse_ip(host)
     if ip is not None:
-        return str(ip)
+        return parts, str(ip)
     labels = host.split(".")
     if len(host) > 253 or not all(_LABEL_RE.fullmatch(label) for label in labels):
         return None
     if _NUMERIC_LABEL_RE.fullmatch(labels[-1]):
         return None
-    return host
+    return parts, host
+
+
+def normalize_target_host(value: str) -> str | None:
+    """Reduces a user-supplied host/URL argument to the bare host it names, or `None` if it
+    does not name one unambiguously: strips surrounding whitespace, any `scheme://`, port,
+    path, query, IPv6 brackets, trailing dots, and lowercases. Userinfo ("@"), backslashes and
+    inner whitespace make the argument invalid rather than being stripped, since other URL
+    parsers read a different host out of them. IP literals come back in canonical form
+    (`ipaddress` string), hostnames only if every label is syntactically valid."""
+    ip = _parse_ip(value.strip().rstrip("."))
+    if ip is not None and "%" not in value:
+        return str(ip)
+    split = _split_target(value)
+    return split[1] if split else None
+
+
+def normalize_target_url(value: str) -> str | None:
+    """`value` rebuilt from its parsed parts with the normalised host (what hosted mode
+    forwards for URL arguments instead of the raw string), or `None` if `normalize_target_host`
+    would reject it. A bare host / host:port argument comes back without a scheme."""
+    split = _split_target(value)
+    if split is None:
+        return None
+    parts, host = split
+    netloc = f"[{host}]" if ":" in host else host
+    if parts.port is not None:
+        netloc = f"{netloc}:{parts.port}"
+    if not parts.scheme:
+        return urlunsplit(("", netloc, parts.path, parts.query, parts.fragment)).removeprefix("//")
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+_IN_ADDR_ARPA = "in-addr.arpa"
+_IP6_ARPA = "ip6.arpa"
+_OCTET_RE = re.compile(r"^(?:0|[1-9][0-9]{0,2})$")
+_NIBBLE_RE = re.compile(r"^[0-9a-f]$")
+# Prefixes a partial ip6.arpa name may not cover, beyond `_BLOCKED_V6`: the IPv4-mapped and
+# NAT64 ranges embed an IPv4 address, which a prefix alone cannot vet.
+_EMBEDDING_V6 = (ipaddress.IPv6Network("::ffff:0:0/96"), _NAT64_WELL_KNOWN)
+
+
+def reverse_name_network(host: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
+    """The address prefix a reverse-DNS name encodes ("1.0.168.192.in-addr.arpa" ->
+    192.168.0.1/32, "168.192.in-addr.arpa" -> 192.168.0.0/16, nibble ip6.arpa names likewise),
+    or `None` if `host` is not under in-addr.arpa / ip6.arpa. Labels are read right to left;
+    the first label that is not a canonical octet / hex nibble ends the prefix, so anything
+    below it (RFC 2317 "0-25.1.168.192.in-addr.arpa", junk labels) is judged by the prefix it
+    sits under, and the bare zone apex encodes the whole address family."""
+    host = host.lower().rstrip(".")
+    for zone, width, bits, base, label_re in (
+        (_IN_ADDR_ARPA, 32, 8, 10, _OCTET_RE),
+        (_IP6_ARPA, 128, 4, 16, _NIBBLE_RE),
+    ):
+        if host != zone and not host.endswith("." + zone):
+            continue
+        labels = host.removesuffix(zone).rstrip(".").split(".") if host != zone else []
+        value = 0
+        prefix_len = 0
+        for label in reversed(labels):
+            if prefix_len == width or not label_re.fullmatch(label) or int(label, base) >= 1 << bits:
+                break
+            value = (value << bits) | int(label, base)
+            prefix_len += bits
+        address = value << (width - prefix_len)
+        if width == 32:
+            return ipaddress.IPv4Network((address, prefix_len))
+        return ipaddress.IPv6Network((address, prefix_len))
+    return None
+
+
+def _is_public_network(net: ipaddress.IPv4Network | ipaddress.IPv6Network) -> bool:
+    """A single address is judged like any literal; a wider prefix is public only if it does
+    not overlap any blocked range (so "10.in-addr.arpa" and "in-addr.arpa" are refused)."""
+    if net.num_addresses == 1:
+        return _is_public_address(net.network_address)
+    if isinstance(net, ipaddress.IPv4Network):
+        return not any(net.overlaps(blocked) for blocked in _BLOCKED_V4)
+    return not any(net.overlaps(blocked) for blocked in (*_BLOCKED_V6, *_EMBEDDING_V6))
 
 
 async def classify_hosted_target(value: str) -> tuple[HostedTargetVerdict, str | None]:
@@ -193,6 +287,9 @@ async def classify_hosted_target(value: str) -> tuple[HostedTargetVerdict, str |
     ip = _parse_ip(host)
     if ip is not None:
         return ("private" if _is_private_ip(ip) else "public"), host
+    reverse = reverse_name_network(host)
+    if reverse is not None and not _is_public_network(reverse):
+        return "private", host
     try:
         addresses = await _resolve(host)
     except (OSError, UnicodeError):

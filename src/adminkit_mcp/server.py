@@ -22,7 +22,7 @@ from mcp.server.fastmcp import FastMCP
 from adminkit_mcp import __version__
 from adminkit_mcp.client import AdminKitClient, ApiRateLimited
 from adminkit_mcp.config import Settings
-from adminkit_mcp.hosted import refuse_private_target
+from adminkit_mcp.hosted import vet_hosted_target
 from adminkit_mcp.tools._common import rate_limited_response
 from adminkit_mcp.tools.check_domain import WHOIS_PAGE
 from adminkit_mcp.tools.check_domain import check_domain as _check_domain
@@ -107,7 +107,7 @@ def build_server(client: AdminKitClient, *, settings: Settings | None = None) ->
         SRV, SSHFP, TLSA, NAPTR. SRV/TLSA owner names may start with `_` service labels, e.g.
         `_sip._tcp.example.com` or `_443._tcp.example.com`."""
         if hosted_mode:
-            refused = await refuse_private_target(
+            refused, name = await vet_hosted_target(
                 "dns_lookup", name, report_url=DNS_LOOKUP_PAGE, require_resolvable=False
             )
             if refused:
@@ -119,7 +119,7 @@ def build_server(client: AdminKitClient, *, settings: Settings | None = None) ->
     async def check_mail_auth(domain: str) -> dict[str, Any]:
         """Check SPF and DMARC posture for a domain's outbound mail authentication."""
         if hosted_mode:
-            refused = await refuse_private_target(
+            refused, domain = await vet_hosted_target(
                 "check_mail_auth", domain, report_url=MAIL_AUTH_PAGE, require_resolvable=False
             )
             if refused:
@@ -131,7 +131,7 @@ def build_server(client: AdminKitClient, *, settings: Settings | None = None) ->
     async def check_domain(domain: str) -> dict[str, Any]:
         """Aggregate domain health overview: whois, TLS, HTTP headers (Check API)."""
         if hosted_mode:
-            refused = await refuse_private_target("check_domain", domain, report_url=WHOIS_PAGE)
+            refused, domain = await vet_hosted_target("check_domain", domain, report_url=WHOIS_PAGE)
             if refused:
                 return refused.to_dict()
         return (await _check_domain(client, domain)).to_dict()
@@ -142,7 +142,7 @@ def build_server(client: AdminKitClient, *, settings: Settings | None = None) ->
         """Check commonly-exposed device ports on a target you have verified you own.
         Requires AdminKit asset ownership verification; never an unverified scan."""
         if hosted_mode:
-            refused = await refuse_private_target("check_owned_ports", target, report_url=PORT_CHECK_PAGE)
+            refused, target = await vet_hosted_target("check_owned_ports", target, report_url=PORT_CHECK_PAGE)
             if refused:
                 return refused.to_dict()
         return (await _check_owned_ports(client, target)).to_dict()
@@ -169,7 +169,7 @@ def build_server(client: AdminKitClient, *, settings: Settings | None = None) ->
         loopback/private targets (CI use only); it is refused by default, and always refused
         on the public hosted endpoint regardless of this argument."""
         if hosted_mode:
-            refused = await refuse_private_target(
+            refused, url = await vet_hosted_target(
                 "check_mcp_endpoint", url, report_url=MCP_CHECK_PAGE, is_url=True
             )
             if refused:
