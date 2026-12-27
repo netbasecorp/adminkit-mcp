@@ -12,12 +12,12 @@ No network: `httpx.MockTransport` with a fake `getaddrinfo`, or the 127.0.0.1 fa
 
 from __future__ import annotations
 
-import asyncio
 import socket
 
 import httpx
 import pytest
 
+from adminkit_mcp.probe import targets
 from adminkit_mcp.probe.mcp_probe import (
     is_dangerous_tool_name,
     probe_mcp_endpoint,
@@ -31,10 +31,10 @@ _HUGE_JSON = b'{"jsonrpc": "2.0", "id": 1, "result": {"n": ' + _HUGE_INT + b"}}"
 
 
 def _public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def fake_getaddrinfo(host: str, port: object, **kwargs: object) -> list[object]:
+    def fake_getaddrinfo(host: str, port: object, **kwargs: object) -> list[object]:
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (PUBLIC, 0))]
 
-    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(targets, "_system_getaddrinfo", fake_getaddrinfo)
 
 
 @pytest.mark.parametrize("content_type", ["application/json", "text/event-stream"])

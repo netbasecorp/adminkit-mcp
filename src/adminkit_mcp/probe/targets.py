@@ -15,9 +15,13 @@ steer the socket to a private address between the check and the connect.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ipaddress
 import re
-from collections.abc import Iterable
+import socket
+import weakref
+from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Literal
 from urllib.parse import SplitResult, urlsplit, urlunsplit
 
@@ -107,16 +111,58 @@ def _parse_ip(host: str) -> IPAddress | None:
         return None
 
 
-# Upper bound on one getaddrinfo call. A slow (or deliberately stalling) authoritative server
-# would otherwise hold the caller, and the executor thread, for the system resolver's full retry
-# schedule; past this the name is treated as unresolvable (OSError), which hosted callers refuse.
+# Upper bound on one hosted-target lookup, waiting for a resolver slot included. Past this the name
+# is treated as unresolvable (OSError), which hosted callers refuse. The timeout frees the caller
+# only: a blocking getaddrinfo cannot be interrupted, so its thread stays busy until the system
+# resolver gives up (its full retry schedule against a stalling authoritative server).
 RESOLVE_TIMEOUT_SECONDS = 3.0
+
+# Lookups therefore run on a small dedicated pool, never on the loop's shared default executor:
+# names under a zone whose nameserver never answers can tie up at most these threads, and nothing
+# else using the default executor stalls behind them. A slot is held until the blocking call
+# really returns (not until the caller times out), and a lookup that cannot get a slot within the
+# timeout is refused instead of queueing behind stalled ones.
+RESOLVER_POOL_SIZE = 8
+_RESOLVER_POOL = ThreadPoolExecutor(max_workers=RESOLVER_POOL_SIZE, thread_name_prefix="adminkit-resolve")
+_resolver_slots: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _system_getaddrinfo(host: str, port: None) -> list[Any]:
+    """The blocking lookup run on `_RESOLVER_POOL` (looked up at call time, so tests can fake it)."""
+    return socket.getaddrinfo(host, port)
+
+
+def _slots(loop: asyncio.AbstractEventLoop) -> asyncio.Semaphore:
+    # asyncio primitives bind to one loop; the pool is process-wide, the semaphore per loop.
+    slots = _resolver_slots.get(loop)
+    if slots is None:
+        slots = _resolver_slots[loop] = asyncio.Semaphore(RESOLVER_POOL_SIZE)
+    return slots
+
+
+def _release_when_done(loop: asyncio.AbstractEventLoop, slots: asyncio.Semaphore) -> Callable[[Any], None]:
+    def release(_future: Any) -> None:
+        with contextlib.suppress(RuntimeError):  # the loop closed while the lookup still blocked
+            loop.call_soon_threadsafe(slots.release)
+
+    return release
 
 
 async def _resolve(host: str) -> list[str]:
     loop = asyncio.get_running_loop()
+    slots = _slots(loop)
     try:
-        infos = await asyncio.wait_for(loop.getaddrinfo(host, None), RESOLVE_TIMEOUT_SECONDS)
+        async with asyncio.timeout(RESOLVE_TIMEOUT_SECONDS):
+            await slots.acquire()
+            try:
+                job = _RESOLVER_POOL.submit(_system_getaddrinfo, host, None)
+            except BaseException:
+                slots.release()
+                raise
+            job.add_done_callback(_release_when_done(loop, slots))
+            infos = await asyncio.wrap_future(job)
     except UnicodeError as exc:
         # The IDNA codec getaddrinfo encodes `host` with rejects empty or over-long labels
         # ("a..b") before any lookup; that is an unresolvable name, like any other OSError.

@@ -5,9 +5,9 @@ No real DNS or network: getaddrinfo is replaced and the Check API is an `httpx.M
 
 from __future__ import annotations
 
-import asyncio
 import json
 import socket
+import threading
 import time
 from typing import Any, cast
 
@@ -54,13 +54,13 @@ def _fake_resolver(monkeypatch: pytest.MonkeyPatch, answers: dict[str, list[str]
     """Replaces getaddrinfo with a table lookup (no real DNS); unknown names raise OSError."""
     asked: list[str] = []
 
-    async def fake_getaddrinfo(host: str, port: object, **kwargs: object) -> list[object]:
+    def fake_getaddrinfo(host: str, port: object, **kwargs: object) -> list[object]:
         asked.append(host)
         if host not in answers:
             raise OSError("name resolution failed")
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (addr, 0)) for addr in answers[host]]
 
-    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(targets, "_system_getaddrinfo", fake_getaddrinfo)
     return asked
 
 
@@ -150,14 +150,19 @@ async def test_hosted_forwards_normalised_host_only(
     assert all(path.startswith("/v1/check/") for path, _target in seen)
 
 
-async def test_resolve_timeout_is_unresolvable(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_resolve_timeout_is_unresolvable(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
     monkeypatch.setattr(targets, "RESOLVE_TIMEOUT_SECONDS", 0.2)
 
-    async def stalled_getaddrinfo(host: str, port: object, **kwargs: object) -> list[object]:
-        await asyncio.sleep(30)
+    unblock = threading.Event()
+
+    def stalled_getaddrinfo(host: str, port: object, **kwargs: object) -> list[object]:
+        unblock.wait(30)
         return []
 
-    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", stalled_getaddrinfo)
+    monkeypatch.setattr(targets, "_system_getaddrinfo", stalled_getaddrinfo)
+    request.addfinalizer(unblock.set)
 
     started = time.monotonic()
     verdict, host = await classify_hosted_target("slow.example.test")

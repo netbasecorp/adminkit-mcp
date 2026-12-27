@@ -20,6 +20,7 @@ import adminkit_mcp
 from adminkit_mcp.client import AdminKitClient
 from adminkit_mcp.config import Settings, for_hosted_http
 from adminkit_mcp.hosted import build_hosted_http_app, client_rate_limit_key, refuse_private_target
+from adminkit_mcp.probe import targets
 from adminkit_mcp.server import build_server
 from fakes.fake_api import all_not_implemented_api, make_recording_client
 
@@ -275,13 +276,13 @@ def _fake_resolver(monkeypatch: pytest.MonkeyPatch, answers: dict[str, list[str]
     """Replaces getaddrinfo with a table lookup (no real DNS); unknown names raise OSError."""
     asked: list[str] = []
 
-    async def fake_getaddrinfo(host: str, port: object, **kwargs: object) -> list[object]:
+    def fake_getaddrinfo(host: str, port: object, **kwargs: object) -> list[object]:
         asked.append(host)
         if host not in answers:
             raise OSError("name resolution failed")
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (addr, 0)) for addr in answers[host]]
 
-    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(targets, "_system_getaddrinfo", fake_getaddrinfo)
     return asked
 
 

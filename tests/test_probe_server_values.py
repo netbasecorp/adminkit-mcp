@@ -5,14 +5,13 @@ refusal or an `error` result. No network: `httpx.MockTransport` and a fake `geta
 
 from __future__ import annotations
 
-import asyncio
 import socket
 from typing import Any
 
 import httpx
 import pytest
 
-from adminkit_mcp.probe import mcp_probe
+from adminkit_mcp.probe import mcp_probe, targets
 from adminkit_mcp.probe.mcp_probe import probe_mcp_endpoint
 from adminkit_mcp.probe.targets import pin_public_address, probe_url_problem, resolve_host_is_private
 
@@ -24,12 +23,12 @@ def _idna_like_dns(monkeypatch: pytest.MonkeyPatch) -> None:
     """Public answer for every name, except that an empty or over-long label raises UnicodeError
     exactly as the real `getaddrinfo` does (its IDNA encoding runs before any lookup)."""
 
-    async def fake_getaddrinfo(host: str, port: object, **kwargs: object) -> list[object]:
+    def fake_getaddrinfo(host: str, port: object, **kwargs: object) -> list[object]:
         if any(not label or len(label) > 63 for label in host.rstrip(".").split(".")):
             raise UnicodeError("label empty or too long")
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (PUBLIC, 0))]
 
-    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(targets, "_system_getaddrinfo", fake_getaddrinfo)
 
 
 def _refused(result: Any, hop: str) -> list[str]:

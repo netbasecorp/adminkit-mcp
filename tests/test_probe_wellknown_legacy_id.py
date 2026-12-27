@@ -6,7 +6,6 @@ documentation address), or 127.0.0.1 literals probed with `allow_private=True`."
 
 from __future__ import annotations
 
-import asyncio
 import json
 import socket
 from typing import Any
@@ -14,7 +13,7 @@ from typing import Any
 import httpx
 import pytest
 
-from adminkit_mcp.probe import mcp_probe
+from adminkit_mcp.probe import mcp_probe, targets
 from adminkit_mcp.probe.mcp_probe import (
     _as_metadata_url,
     _protected_resource_metadata_urls,
@@ -27,10 +26,10 @@ ASM = "/.well-known/oauth-authorization-server"
 
 
 def _public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def fake_getaddrinfo(host: str, port: object, **kwargs: object) -> list[object]:
+    def fake_getaddrinfo(host: str, port: object, **kwargs: object) -> list[object]:
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (PUBLIC, 0))]
 
-    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(targets, "_system_getaddrinfo", fake_getaddrinfo)
 
 
 def _record_vetting(monkeypatch: pytest.MonkeyPatch) -> list[str]:

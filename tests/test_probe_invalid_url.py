@@ -3,12 +3,12 @@ out of range, no host) into an `error` result before any DNS lookup or connectio
 
 from __future__ import annotations
 
-import asyncio
 import socket
 
 import httpx
 import pytest
 
+from adminkit_mcp.probe import targets
 from adminkit_mcp.probe.mcp_probe import probe_mcp_endpoint
 from adminkit_mcp.probe.targets import probe_url_problem
 
@@ -26,11 +26,11 @@ INVALID_URLS = [
 def _no_network(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     calls: list[str] = []
 
-    async def fake_getaddrinfo(host: str, *args: object, **kwargs: object) -> list[object]:
+    def fake_getaddrinfo(host: str, *args: object, **kwargs: object) -> list[object]:
         calls.append(host)
         raise AssertionError(f"unexpected DNS lookup for {host!r}")
 
-    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(targets, "_system_getaddrinfo", fake_getaddrinfo)
     monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
     return calls
 

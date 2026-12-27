@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import asyncio
 import socket
 
 import pytest
 
+from adminkit_mcp.probe import targets
 from adminkit_mcp.probe.targets import (
     PrivateTargetError,
     check_target_allowed,
@@ -42,28 +42,28 @@ async def test_check_target_allowed_permits_public_ip_literal_by_default() -> No
 async def test_hostname_resolving_only_to_private_addresses_is_blocked(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def fake_getaddrinfo(host: str, port: object, **kwargs: object) -> list[object]:
+    def fake_getaddrinfo(host: str, port: object, **kwargs: object) -> list[object]:
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.1.2.3", 0))]
 
-    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(targets, "_system_getaddrinfo", fake_getaddrinfo)
     assert await resolve_host_is_private("internal.example.test") is True
 
 
 async def test_hostname_resolving_to_a_public_address_is_not_blocked(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def fake_getaddrinfo(host: str, port: object, **kwargs: object) -> list[object]:
+    def fake_getaddrinfo(host: str, port: object, **kwargs: object) -> list[object]:
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
 
-    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(targets, "_system_getaddrinfo", fake_getaddrinfo)
     assert await resolve_host_is_private("public.example.test") is False
 
 
 async def test_unresolvable_hostname_is_not_treated_as_private(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def fake_getaddrinfo(host: str, port: object, **kwargs: object) -> list[object]:
+    def fake_getaddrinfo(host: str, port: object, **kwargs: object) -> list[object]:
         raise OSError("name resolution failed")
 
-    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(targets, "_system_getaddrinfo", fake_getaddrinfo)
     assert await resolve_host_is_private("does-not-resolve.example.test") is False
 
 

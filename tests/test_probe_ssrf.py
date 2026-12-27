@@ -4,7 +4,6 @@ No network: `httpx.MockTransport`, a fake `getaddrinfo`, and a recording httpcor
 
 from __future__ import annotations
 
-import asyncio
 import json
 import socket
 from typing import Any
@@ -24,12 +23,12 @@ def _fake_dns(monkeypatch: pytest.MonkeyPatch, answers: list[list[str]]) -> list
     """Each lookup returns the next answer list (the last one repeats); returns the lookup log."""
     calls: list[str] = []
 
-    async def fake_getaddrinfo(host: str, port: object, **kwargs: object) -> list[object]:
+    def fake_getaddrinfo(host: str, port: object, **kwargs: object) -> list[object]:
         answer = answers[min(len(calls), len(answers) - 1)]
         calls.append(host)
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (a, 0)) for a in answer]
 
-    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(targets, "_system_getaddrinfo", fake_getaddrinfo)
     return calls
 
 
