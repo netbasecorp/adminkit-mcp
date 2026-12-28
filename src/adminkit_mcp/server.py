@@ -157,7 +157,8 @@ def build_server(client: AdminKitClient, *, settings: Settings | None = None) ->
     @_rate_limit_aware
     async def get_radar(protocol: str | None = None) -> dict[str, Any]:
         """Get aggregated honeypot/telemetry trend data for a protocol (mqtt, modbus,
-        mcp, rtsp, telnet, dns). Only ever aggregated across >=5 tenants."""
+        mcp, rtsp, telnet, dns). AdminKit's own honeypot data has no threshold;
+        customer-contributed data is included only once >=5 organizations contribute."""
         return (await _get_radar(client, protocol)).to_dict()
 
     @mcp.tool()

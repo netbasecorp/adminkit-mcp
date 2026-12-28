@@ -1,4 +1,7 @@
-"""`get_radar` tool (spec section 18.8): aggregated honeypot/telemetry trends (k>=5 only).
+"""`get_radar` tool (spec section 18.8): aggregated honeypot/telemetry trends.
+
+AdminKit's own honeypot data is published with no threshold; customer-contributed data only
+once at least 5 distinct organizations make up a bucket (`platform/adminkit/radar/service.py`).
 
 Live on the public API (M10, `platform/adminkit/radar/router.py`): `GET
 /v1/radar/{protocol}/trends`, no auth required. The `protocol` argument is optional at the
