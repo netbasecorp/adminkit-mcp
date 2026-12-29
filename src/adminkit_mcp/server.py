@@ -93,8 +93,10 @@ def build_server(client: AdminKitClient, *, settings: Settings | None = None) ->
     @mcp.tool()
     @_rate_limit_aware
     async def check_ip(ip: str | None = None) -> dict[str, Any]:
-        """Check the caller's own public IP: ASN, geolocation hint, and whether it looks
-        like a shared/CGNAT address. `ip` is reserved for a future verified lookup."""
+        """Check the caller's own public IP through the Check API: shared-address (CGNAT) status, reported
+        as unknown until carrier data is wired in, plus an RDAP expiry check and IPv6 exposure. No ASN or
+        location: those come only from the site fallback used when the API cannot be reached. `ip` is
+        reserved for a future verified lookup."""
         if hosted_mode:
             # The lookup would come from this server, not the caller: never report our own IP.
             return hosted_check_ip().to_dict()
