@@ -16,7 +16,9 @@ inputs:
     description: >-
       Minimum result that fails the step: "none" (never fail on findings), "warning" (any
       finding), or "critical" (a high/critical-severity finding). A scan that cannot reach the
-      target at all always fails the step, independent of this setting.
+      target at all always fails the step, independent of this setting. A private/loopback target
+      refused while allow-private is false is the exception: it is reported as "skipped" and the
+      step exits 0, also independent of this setting.
     required: false
     default: "critical"
   api-key:
