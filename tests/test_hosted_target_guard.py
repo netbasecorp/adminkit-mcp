@@ -26,10 +26,10 @@ from adminkit_mcp.probe.targets import (
 from adminkit_mcp.server import build_server
 from fakes.fake_api import all_not_implemented_api
 
-# tool -> name of its target argument
+# tool -> name of its target argument. `check_owned_ports` is not here: hosted mode never vets or
+# forwards its target at all (see test_check_owned_ports.py, hosted test).
 _HOSTED_TOOLS = {
     "check_domain": "domain",
-    "check_owned_ports": "target",
     "dns_lookup": "name",
     "check_mail_auth": "domain",
     "check_mcp_endpoint": "url",
@@ -128,7 +128,6 @@ def test_normalize_target_rejects_authority_tricks(target: str) -> None:
     [
         ("check_domain", " Example.COM. ", "example.com"),
         ("check_domain", "https://example.com/path?q=1", "example.com"),
-        ("check_owned_ports", "example.com:8443", "example.com"),
         ("dns_lookup", "EXAMPLE.com.", "example.com"),
         ("dns_lookup", "_dmarc.Example.com", "_dmarc.example.com"),
         ("check_mail_auth", "mailto.example.com.", "mailto.example.com"),

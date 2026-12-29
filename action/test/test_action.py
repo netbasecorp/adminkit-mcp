@@ -36,7 +36,18 @@ SCAN_PY = ACTION_DIR / "scan.py"
 ACTION_YML = ACTION_DIR / "action.yml"
 
 sys.path.insert(0, str(ACTION_DIR))
+import network_guard  # noqa: E402 -- test/ (this script's own directory)
 import scan  # noqa: E402
+
+GUARD_SITE = Path(__file__).resolve().parent / "guard_site"
+
+
+def install_network_guard(record_dir: str) -> None:
+    """Installs `network_guard` here and, via `guard_site/sitecustomize.py` on PYTHONPATH, in every
+    child Python started with this environment (`scan.py` runs); all share one record file."""
+    os.environ[network_guard.LOG_ENV] = str(Path(record_dir) / "blocked.log")
+    os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, [str(GUARD_SITE), os.environ.get("PYTHONPATH")]))
+    network_guard.install()
 
 
 def start_server(config: FakeMcpConfig) -> tuple[ThreadingHTTPServer, str]:
@@ -785,7 +796,54 @@ def test_install_step_uses_private_venv_under_runner_temp() -> None:
         )
 
 
+def test_network_guard_blocks_real_network() -> None:
+    """The guard blocks real lookups and non-loopback/port-53 sockets, here and in a child Python,
+    and lets loopback through. 192.0.2.0/24 is TEST-NET-1 (RFC 5737); nothing is ever sent."""
+    for attempt in (
+        lambda: socket.getaddrinfo("example.com", 443),
+        lambda: socket.create_connection(("192.0.2.1", 80), timeout=1),
+    ):
+        try:
+            attempt()
+        except AssertionError as exc:
+            check("real network access" in str(exc), f"unexpected guard message: {exc}")
+        else:
+            raise AssertionError("network guard let a real network attempt through")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        try:
+            sock.sendto(b"\x00", ("127.0.0.53", 53))  # the stub resolver forwards upstream
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("network guard let a datagram to the stub resolver through")
+        sock.sendto(b"\x00", ("127.0.0.1", 9))  # loopback discard port: allowed
+    child = subprocess.run(  # noqa: S603 -- fixed argv, this interpreter
+        [sys.executable, "-c", "import socket; socket.create_connection(('192.0.2.1', 80), timeout=1)"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    check(
+        child.returncode != 0 and "real network access" in child.stderr,
+        f"child Python must be guarded too: rc={child.returncode} stderr={child.stderr!r}",
+    )
+    blocked = network_guard.blocked_attempts()
+    check(len(blocked) == 4, f"guard must record every blocked attempt: {blocked}")
+    network_guard.clear_blocked_attempts()
+
+
 def main() -> int:
+    with tempfile.TemporaryDirectory() as record_dir:
+        install_network_guard(record_dir)
+        run_all()
+        blocked = network_guard.blocked_attempts()
+        check(not blocked, f"tests attempted real network access: {blocked}")
+    print("all integrations/github-action tests passed")
+    return 0
+
+
+def run_all() -> None:
+    test_network_guard_blocks_real_network()
     test_scan_step_does_not_execute_shell_in_inputs()
     test_setup_python_does_not_update_job_environment()
     test_install_step_uses_private_venv_under_runner_temp()
@@ -805,8 +863,6 @@ def main() -> int:
     test_stdout_has_no_line_starting_with_double_colon_from_target_data()
     test_github_output_no_newline_injection()
     test_action_survives_non_string_tool_names()
-    print("all integrations/github-action tests passed")
-    return 0
 
 
 if __name__ == "__main__":

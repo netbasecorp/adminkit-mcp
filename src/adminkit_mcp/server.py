@@ -32,8 +32,8 @@ from adminkit_mcp.tools.check_mail_auth import MAIL_AUTH_PAGE
 from adminkit_mcp.tools.check_mail_auth import check_mail_auth as _check_mail_auth
 from adminkit_mcp.tools.check_mcp_endpoint import MCP_CHECK_PAGE
 from adminkit_mcp.tools.check_mcp_endpoint import check_mcp_endpoint as _check_mcp_endpoint
-from adminkit_mcp.tools.check_owned_ports import PORT_CHECK_PAGE
 from adminkit_mcp.tools.check_owned_ports import check_owned_ports as _check_owned_ports
+from adminkit_mcp.tools.check_owned_ports import hosted_check_owned_ports
 from adminkit_mcp.tools.dns_lookup import DNS_LOOKUP_PAGE
 from adminkit_mcp.tools.dns_lookup import dns_lookup as _dns_lookup
 from adminkit_mcp.tools.explain_report import explain_report as _explain_report
@@ -139,12 +139,14 @@ def build_server(client: AdminKitClient, *, settings: Settings | None = None) ->
     @mcp.tool()
     @_rate_limit_aware
     async def check_owned_ports(target: str) -> dict[str, Any]:
-        """Check commonly-exposed device ports on a target you have verified you own.
-        Requires AdminKit asset ownership verification; never an unverified scan."""
+        """Check commonly-exposed device ports on an IP address you own: your own public IP
+        (the address this server's requests come from) or an IP verified as an AdminKit asset.
+        `target` must be an IPv4/IPv6 literal; a hostname is refused without a request. Ports
+        of an unowned IP are not scanned. On the public hosted endpoint this always returns
+        `skipped` (the server's IP is not yours) and points to the port-check page."""
         if hosted_mode:
-            refused, target = await vet_hosted_target("check_owned_ports", target, report_url=PORT_CHECK_PAGE)
-            if refused:
-                return refused.to_dict()
+            # The scan would treat this server's egress IP as the caller's: never forward.
+            return hosted_check_owned_ports().to_dict()
         return (await _check_owned_ports(client, target)).to_dict()
 
     @mcp.tool()

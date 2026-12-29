@@ -32,7 +32,7 @@ ToolCall = Callable[[AdminKitClient], Awaitable[ToolResponse]]
 _CHECK_TOOLS: list[tuple[str, str, ToolCall, str]] = [
     ("dns_lookup", "/v1/check/dns", lambda c: dns_lookup(c, "example.com", "A"), "dns-lookup"),
     ("check_mail_auth", "/v1/check/mail", lambda c: check_mail_auth(c, "example.com"), "spf-check"),
-    ("check_owned_ports", "/v1/check/ports", lambda c: check_owned_ports(c, "example.com"), "port-check"),
+    ("check_owned_ports", "/v1/check/ports", lambda c: check_owned_ports(c, "203.0.113.9"), "port-check"),
     (
         "check_mcp_endpoint",
         "/v1/check/mcp-endpoint",

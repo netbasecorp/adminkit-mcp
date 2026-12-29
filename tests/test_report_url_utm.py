@@ -182,13 +182,13 @@ async def test_check_mcp_endpoint_live_api_falls_back_to_own_page() -> None:
 
 
 async def test_check_owned_ports_live_api_falls_back_to_own_page() -> None:
-    payload = check_result_payload(check="ports", target="verified.example.com")
+    payload = check_result_payload(check="ports", target="203.0.113.9")
     api = make_client(
         {("POST", "/v1/check/ports"): json_handler(200, payload)}, base_url="https://api.adminkit.net"
     )
     client = await _fake_client(api=api)
     try:
-        result = await check_owned_ports(client, "verified.example.com")
+        result = await check_owned_ports(client, "203.0.113.9")
     finally:
         await client.aclose()
     assert result.report_url == PORT_CHECK_PAGE + "?utm_source=mcp"
