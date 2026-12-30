@@ -137,35 +137,32 @@ def _body_retry_after(response: httpx.Response) -> int | None:
     return math.ceil(value)
 
 
+_MAX_ERROR_DETAIL = 200
+
+
 def problem_detail(response: httpx.Response) -> str | None:
-    """The RFC 9457 problem `detail` (or `title`) of an error response, if it has one."""
+    """Agent-safe RFC 9457 problem `detail` (else `title`) of an error response: only a
+    non-blank string, stripped and truncated to `_MAX_ERROR_DETAIL` chars. None when the body is
+    not a JSON object or carries neither as a string -- a FastAPI 422 `detail` list or any other
+    non-string is never repr()'d into a tool result."""
     try:
         payload = response.json()
     except ValueError:
         return None
     if not isinstance(payload, dict):
         return None
-    detail = payload.get("detail") or payload.get("title")
-    return str(detail) if detail else None
-
-
-_MAX_ERROR_DETAIL = 200
+    for key in ("detail", "title"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()[:_MAX_ERROR_DETAIL]
+    return None
 
 
 def error_detail(response: httpx.Response) -> str:
-    """Agent-safe text for an error response: the problem+json string `detail` (else `title`),
-    truncated, or a fixed "AdminKit API returned HTTP <code>" message. The raw body is never
-    used, so a CDN/proxy HTML error page is not echoed into a tool result."""
-    try:
-        payload = response.json()
-    except ValueError:
-        payload = None
-    if isinstance(payload, dict):
-        for key in ("detail", "title"):
-            value = payload.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()[:_MAX_ERROR_DETAIL]
-    return f"AdminKit API returned HTTP {response.status_code}"
+    """Agent-safe text for an error response: `problem_detail`, or a fixed "AdminKit API
+    returned HTTP <code>" message. The raw body is never used, so a CDN/proxy HTML error page is
+    not echoed into a tool result."""
+    return problem_detail(response) or f"AdminKit API returned HTTP {response.status_code}"
 
 
 class AdminKitClient:

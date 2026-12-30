@@ -7,7 +7,7 @@ from typing import Any
 
 import httpx
 
-from adminkit_mcp.client import AdminKitClient, ApiOutage, ApiRateLimited, ApiUnavailable
+from adminkit_mcp.client import AdminKitClient, ApiOutage, ApiRateLimited, ApiUnavailable, problem_detail
 from adminkit_mcp.envelope import ToolResponse, not_available_yet
 
 
@@ -95,7 +95,7 @@ def api_error_response(tool: str, response: httpx.Response, *, report_url: str |
     but 404/429): `error`, with the problem+json `detail` (or `title`) as the message, e.g. the
     platform's 422 for an invalid target (`platform/adminkit/check/validation.py`)."""
     code = response.status_code
-    message = _problem_detail(response) or f"The Check API rejected the request (HTTP {code})."
+    message = problem_detail(response) or f"The Check API rejected the request (HTTP {code})."
     return ToolResponse(
         tool=tool,
         status="error",
@@ -297,8 +297,7 @@ async def call_tools_api(
             tool=tool,
             status="error",
             result={
-                "message": _problem_detail(exc.response)
-                or f"Invalid input (HTTP {exc.response.status_code})."
+                "message": problem_detail(exc.response) or f"Invalid input (HTTP {exc.response.status_code})."
             },
             report_url=report_url,
         )
@@ -306,16 +305,3 @@ async def call_tools_api(
     if payload is None:
         return unexpected_body_response(tool, what=f"/v1/tools/{path}", report_url=report_url)
     return payload
-
-
-def _problem_detail(response: httpx.Response) -> str | None:
-    """The problem+json `detail` (else `title`) of an error response, or None when the body is
-    not a JSON object or carries neither."""
-    try:
-        payload = response.json()
-    except ValueError:
-        return None
-    if not isinstance(payload, dict):
-        return None
-    detail = payload.get("detail") or payload.get("title")
-    return str(detail) if detail else None

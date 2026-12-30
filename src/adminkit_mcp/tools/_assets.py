@@ -18,7 +18,7 @@ from typing import Any
 
 import httpx
 
-from adminkit_mcp.client import retry_after_seconds
+from adminkit_mcp.client import problem_detail, retry_after_seconds
 from adminkit_mcp.envelope import ToolResponse
 from adminkit_mcp.tools._common import rate_limit_fix_hint, with_retry_wait
 
@@ -96,7 +96,7 @@ def map_error(tool: str, response: httpx.Response, *, action: str) -> ToolRespon
     """Maps a 4xx (other than 404, which the client raises as `ApiUnavailable`; 5xx and
     transport errors arrive as `ApiOutage` and map to `unreachable`).
     `action` is lowercase for use mid-sentence, e.g. "listing assets"."""
-    detail = _problem_detail(response)
+    detail = problem_detail(response)
     if response.status_code in (401, 403):
         message = f"The AdminKit API rejected the configured API key (X-API-Key) for {action}."
         fix_hint: str | None = "Check that ADMINKIT_API_KEY is a valid, unrevoked key for your account."
@@ -110,14 +110,3 @@ def map_error(tool: str, response: httpx.Response, *, action: str) -> ToolRespon
     return ToolResponse(
         tool=tool, status="error", result={"message": message}, fix_hint=fix_hint, report_url=ASSETS_PAGE
     )
-
-
-def _problem_detail(response: httpx.Response) -> str | None:
-    try:
-        payload = response.json()
-    except ValueError:
-        return None
-    if not isinstance(payload, dict):
-        return None
-    detail = payload.get("detail") or payload.get("title")
-    return str(detail) if detail else None

@@ -60,7 +60,7 @@ class Settings:
             api_base=os.environ.get("ADMINKIT_API_BASE", DEFAULT_API_BASE).rstrip("/"),
             site_base=os.environ.get("ADMINKIT_SITE_BASE", DEFAULT_SITE_BASE).rstrip("/"),
             api_key=os.environ.get("ADMINKIT_API_KEY") or None,
-            timeout_seconds=float(os.environ.get("ADMINKIT_MCP_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS)),
+            timeout_seconds=_env_float("ADMINKIT_MCP_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS, minimum=0.0),
             rate_limit_per_second=_env_float(
                 "ADMINKIT_MCP_RATE_LIMIT_PER_SECOND", DEFAULT_RATE_LIMIT_PER_SECOND, minimum=0.0
             ),
@@ -75,8 +75,8 @@ class Settings:
                 minimum=1.0,
                 inclusive=True,
             ),
-            hosted_max_body_bytes=int(
-                os.environ.get("ADMINKIT_MCP_HOSTED_MAX_BODY_BYTES", DEFAULT_HOSTED_MAX_BODY_BYTES)
+            hosted_max_body_bytes=_env_int(
+                "ADMINKIT_MCP_HOSTED_MAX_BODY_BYTES", DEFAULT_HOSTED_MAX_BODY_BYTES, minimum=1
             ),
             hosted_allowed_hosts=_parse_host_list(os.environ.get("ADMINKIT_MCP_ALLOWED_HOSTS", "")),
             hosted_trusted_proxies=parse_trusted_proxies(os.environ.get("ADMINKIT_MCP_TRUSTED_PROXIES", "")),
@@ -98,6 +98,22 @@ def _env_float(name: str, default: float, *, minimum: float, inclusive: bool = F
         raise ValueError(f"{name} must be a number {bound}, got {raw!r}") from None
     if not math.isfinite(value) or value < minimum or (value == minimum and not inclusive):
         raise ValueError(f"{name} must be a finite number {bound}, got {raw!r}")
+    return value
+
+
+def _env_int(name: str, default: int, *, minimum: int) -> int:
+    """An integer from env var `name` (or `default` when unset/blank) that is at least `minimum`.
+    Anything else raises `ValueError` naming the variable, so a 0/negative request-body cap
+    stops the server at startup instead of rejecting every request."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be an integer >= {minimum}, got {raw!r}") from None
+    if value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}, got {raw!r}")
     return value
 
 
