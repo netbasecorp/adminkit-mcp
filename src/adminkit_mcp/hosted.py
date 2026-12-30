@@ -39,6 +39,7 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from adminkit_mcp.bounds import MAX_NAME_LENGTH, MAX_URL_LENGTH, describe, target_length_problem
 from adminkit_mcp.client_ip import ClientIpPolicy
 from adminkit_mcp.config import Settings
 from adminkit_mcp.envelope import ToolResponse
@@ -58,7 +59,7 @@ async def vet_hosted_target(
     normalised host, or with `is_url` the URL rebuilt from its parsed parts around that host.
     Hosted tools forward this instead of the raw argument. The value is "" when refused."""
     refused, host = await _refusal(
-        tool, host_or_url, report_url=report_url, require_resolvable=require_resolvable
+        tool, host_or_url, report_url=report_url, require_resolvable=require_resolvable, is_url=is_url
     )
     if refused is not None or host is None:
         return refused, ""
@@ -87,16 +88,17 @@ async def refuse_private_target(
     connects to the name, and record-only owner names (`_dmarc.`, SRV, TXT) legitimately have
     no address, so an unresolvable name is let through there; tools that connect to the
     target refuse it."""
-    del is_url  # normalisation strips the scheme/path whether or not the caller says URL
+    # Normalisation strips the scheme/path whether or not the caller says URL; `is_url` only
+    # picks the length limit (a URL may be longer than a host name).
     refused, _host = await _refusal(
-        tool, host_or_url, report_url=report_url, require_resolvable=require_resolvable
+        tool, host_or_url, report_url=report_url, require_resolvable=require_resolvable, is_url=is_url
     )
     return refused
 
 
 def _invalid_message(host_or_url: str) -> str:
     return (
-        f"The public hosted endpoint refuses target {host_or_url.strip()!r}: it is not a "
+        f"The public hosted endpoint refuses target {describe(host_or_url.strip())}: it is not a "
         "valid hostname, IP address or URL."
     )
 
@@ -114,16 +116,24 @@ def _skipped(tool: str, message: str, report_url: str | None) -> ToolResponse:
 
 
 async def _refusal(
-    tool: str, host_or_url: str, *, report_url: str | None, require_resolvable: bool
+    tool: str, host_or_url: str, *, report_url: str | None, require_resolvable: bool, is_url: bool
 ) -> tuple[ToolResponse | None, str | None]:
+    # Length first: an overlong argument is refused before any parsing or DNS lookup, and the
+    # refusal never repeats it.
+    limit = MAX_URL_LENGTH if is_url else MAX_NAME_LENGTH
+    too_long = target_length_problem("target", host_or_url, max_length=limit)
+    if too_long is not None:
+        return ToolResponse(
+            tool=tool, status="error", result={"message": too_long}, report_url=report_url
+        ), None
     verdict, host = await classify_hosted_target(host_or_url)
     if verdict == "public" or (verdict == "unresolvable" and not require_resolvable):
         return None, host
     if verdict == "private":
-        message = f"The public hosted endpoint refuses to target private/loopback host {host!r}."
+        message = f"The public hosted endpoint refuses to target private/loopback host {describe(host)}."
     elif verdict == "unresolvable":
         message = (
-            f"The public hosted endpoint refuses to target {host!r}: it does not resolve to any "
+            f"The public hosted endpoint refuses to target {describe(host)}: it does not resolve to any "
             "address, so it cannot be verified as public."
         )
     else:

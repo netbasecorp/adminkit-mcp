@@ -677,6 +677,67 @@ def test_action_survives_non_string_tool_names() -> None:
     check(outputs.get("score", "") != "", "score must be written")
 
 
+SECRET_URL = "https://user:tok@h.example/p?k=s#frag"
+
+
+def test_summary_shows_url_without_userinfo_query_or_fragment() -> None:
+    """The scanned URL may carry credentials in userinfo or the query. Summary, stdout and
+    GITHUB_OUTPUT show only scheme://host[:port]/path, also where the probe embeds the URL in its
+    summary or a finding detail."""
+
+    async def probe(url: str, **_kwargs: Any) -> McpProbeResult:
+        return McpProbeResult(
+            url=url,
+            status="warn",
+            summary=f"probed {url} (redirected to http://u2:pw2@h.example:8443/q?token=zz)",
+            score=70,
+            findings=[
+                McpFinding(
+                    id="mcp.no_tls",
+                    severity="medium",
+                    title=f"Plain HTTP at {url}",
+                    detail=f"{url} uses plain HTTP; SSE at {url}/sse?session=abc",
+                    fix_hint=f"Serve '{url}' over https",
+                )
+            ],
+        )
+
+    code, stdout, summary, output = _run_patched(probe, ["--url", SECRET_URL, "--fail-on", "none"])
+    check(code == 0, f"fail-on=none must exit 0, got {code}")
+    check("- URL: `https://h.example/p`" in summary, f"URL line must be scheme://host/path: {summary!r}")
+    check("h.example:8443/q" in summary, f"port and path must be kept: {summary!r}")
+    for name, text in (("summary", summary), ("stdout", stdout), ("GITHUB_OUTPUT", output)):
+        for secret in ("user:", "tok@", "k=s", "frag", "u2", "pw2", "token=zz", "session=abc"):
+            check(secret not in text, f"{name} must not contain {secret!r}: {text!r}")
+    check("https://h.example/p uses plain HTTP" in output, f"detail must keep the cleaned URL: {output!r}")
+
+    check(scan._url_without_secrets("https://user:tok@h.example/p?k=s") == "https://h.example/p", "")
+    check(scan._url_without_secrets("http://a:b@[::1]:8080/m?x=1#f") == "http://[::1]:8080/m", "")
+    check(scan._url_without_secrets("http://[::1") == "<url>", "unparsable URL must not be echoed")
+    check(scan._url_without_secrets("no-scheme-secret") == "<url>", "hostless text must not be echoed")
+
+
+def test_end_to_end_url_with_credentials_not_echoed() -> None:
+    """Through a real 127.0.0.1 fake MCP server: the probe's own plain-HTTP finding embeds the
+    URL; userinfo and query must not reach stdout, the job summary or the outputs."""
+    server, base_url = start_server(FakeMcpConfig(require_auth=False, tool_names=("search",)))
+    host_port = base_url.removeprefix("http://")
+    try:
+        code, proc, summary, outputs, raw_output = run_scan_full(
+            f"http://scanuser:s3cr3tTok@{host_port}/mcp?api_key=qs3cr3t", "none"
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+    stdout = proc.stdout.decode("utf-8")
+    check(b"Traceback" not in proc.stderr, f"scan must not crash: {proc.stderr!r}")
+    check(f"- URL: `http://{host_port}/mcp`" in summary, f"URL line must be stripped: {summary!r}")
+    for name, text in (("stdout", stdout), ("summary", summary), ("GITHUB_OUTPUT", raw_output)):
+        for secret in ("scanuser", "s3cr3tTok", "api_key", "qs3cr3t"):
+            check(secret not in text, f"{name} must not contain {secret!r}: {text!r}")
+    check(code == 0, f"fail-on=none must exit 0, got {code} ({summary!r})")
+
+
 def action_step_block(name_prefix: str) -> str:
     """Raw text of the action.yml step whose `- name:` starts with `name_prefix`."""
     lines = ACTION_YML.read_text().splitlines()
@@ -863,6 +924,8 @@ def run_all() -> None:
     test_stdout_has_no_line_starting_with_double_colon_from_target_data()
     test_github_output_no_newline_injection()
     test_action_survives_non_string_tool_names()
+    test_summary_shows_url_without_userinfo_query_or_fragment()
+    test_end_to_end_url_with_credentials_not_echoed()
 
 
 if __name__ == "__main__":

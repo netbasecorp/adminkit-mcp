@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from adminkit_mcp.bounds import bounded_message
 from adminkit_mcp.client import AdminKitClient
 from adminkit_mcp.envelope import ToolResponse, ToolStatus
 from adminkit_mcp.tools._common import call_tools_api, invalid_input, validate_text_input
@@ -28,14 +29,14 @@ _VERDICT_STATUS: dict[str, ToolStatus] = {
 
 
 def _first_fix_hint(findings: Any) -> str | None:
-    """The message of the worst finding (error before warning), or None if there is none."""
+    """The message of the worst finding (error before warning), or None if there is none or it
+    is not a non-blank string (`bounds.bounded_message`: cut to 200 chars)."""
     if not isinstance(findings, list):
         return None
     for severity in ("error", "warning"):
         for finding in findings:
             if isinstance(finding, dict) and finding.get("severity") == severity:
-                message = finding.get("message")
-                return str(message) if message else None
+                return bounded_message(finding.get("message"))
     return None
 
 

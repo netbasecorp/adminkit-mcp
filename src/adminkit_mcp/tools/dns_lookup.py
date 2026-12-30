@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import httpx
 
+from adminkit_mcp.bounds import MAX_NAME_LENGTH
 from adminkit_mcp.client import AdminKitClient, ApiUnavailable
 from adminkit_mcp.envelope import ToolResponse
 from adminkit_mcp.tools._common import (
@@ -12,6 +13,8 @@ from adminkit_mcp.tools._common import (
     json_object,
     map_check_result,
     outage_response,
+    site_message,
+    target_too_long,
     unexpected_body_response,
 )
 
@@ -24,6 +27,9 @@ ALLOWED_TYPES = frozenset(
 
 
 async def dns_lookup(client: AdminKitClient, name: str, type: str = "A") -> ToolResponse:
+    too_long = target_too_long(TOOL, "name", name, max_length=MAX_NAME_LENGTH, report_url=DNS_LOOKUP_PAGE)
+    if too_long is not None:
+        return too_long
     record_type = type.strip().upper()
     if record_type not in ALLOWED_TYPES:
         return ToolResponse(
@@ -61,7 +67,7 @@ async def _from_site(client: AdminKitClient, name: str, record_type: str) -> Too
     answers = payload.get("answers", [])
     fix_hint = None
     if not ok:
-        fix_hint = payload.get("message") or f"The DNS lookup returned status {status!r}."
+        fix_hint = site_message(payload)
     return ToolResponse(
         tool=TOOL,
         status="ok" if ok else "error",

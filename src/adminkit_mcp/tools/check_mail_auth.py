@@ -12,6 +12,7 @@ from typing import Any
 
 import httpx
 
+from adminkit_mcp.bounds import MAX_NAME_LENGTH
 from adminkit_mcp.client import AdminKitClient, ApiUnavailable
 from adminkit_mcp.envelope import ToolResponse, ToolStatus
 from adminkit_mcp.tools._common import (
@@ -21,6 +22,7 @@ from adminkit_mcp.tools._common import (
     map_check_result,
     outage_response,
     site_error_response,
+    target_too_long,
     unexpected_body_response,
 )
 
@@ -36,7 +38,11 @@ def _dmarc_policy(dmarc: dict[str, Any]) -> str | None:
     ``null`` means no valid policy). Falls back to ``tags.p`` only when ``policy`` is absent (a site
     deployment older than that field).
     """
-    policy = dmarc["policy"] if "policy" in dmarc else (dmarc.get("tags") or {}).get("p")
+    if "policy" in dmarc:
+        policy = dmarc["policy"]
+    else:
+        tags = dmarc.get("tags")
+        policy = tags.get("p") if isinstance(tags, dict) else None
     if not isinstance(policy, str):
         return None
     policy = policy.lower()
@@ -54,7 +60,18 @@ def _spf_permerror(spf: dict[str, Any]) -> bool:
     return spf.get("lookupLimitExceeded") is True
 
 
+def _malformed(result: dict[str, Any]) -> bool:
+    """Whether an /api/mailauth result has a `findings` that is not a list or `tags` that is not
+    an object (a broken or foreign deployment): its verdict cannot be trusted."""
+    findings = result.get("findings", [])
+    tags = result.get("tags")
+    return not isinstance(findings, list) or (tags is not None and not isinstance(tags, dict))
+
+
 async def check_mail_auth(client: AdminKitClient, domain: str) -> ToolResponse:
+    too_long = target_too_long(TOOL, "domain", domain, max_length=MAX_NAME_LENGTH, report_url=MAIL_AUTH_PAGE)
+    if too_long is not None:
+        return too_long
     try:
         resp = await client.call_api("POST", "/v1/check/mail", json={"target": domain, "options": {}})
     except ApiUnavailable:
@@ -79,10 +96,12 @@ async def _from_site(client: AdminKitClient, domain: str) -> ToolResponse:
         payload, http_ok = site
         if not http_ok:
             return site_error_response(TOOL, payload, report_url=MAIL_AUTH_PAGE)
+        if _malformed(payload):
+            return unexpected_body_response(TOOL, what="The AdminKit site", report_url=MAIL_AUTH_PAGE)
         results.append(payload)
     spf, dmarc = results
 
-    findings = list(spf.get("findings", [])) + list(dmarc.get("findings", []))
+    findings = [*spf.get("findings", []), *dmarc.get("findings", [])]
     spf_status = spf.get("status")
     spf_found = spf_status == "ok"
     spf_permerror = spf_found and _spf_permerror(spf)

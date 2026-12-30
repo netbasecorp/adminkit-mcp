@@ -21,12 +21,14 @@ import ipaddress
 
 import httpx
 
+from adminkit_mcp.bounds import MAX_NAME_LENGTH, describe
 from adminkit_mcp.client import AdminKitClient, ApiUnavailable
 from adminkit_mcp.envelope import ToolResponse
 from adminkit_mcp.tools._common import (
     api_error_response,
     json_object,
     map_check_result,
+    target_too_long,
     unexpected_body_response,
 )
 
@@ -64,15 +66,18 @@ def _ip_literal(target: str) -> str | None:
 
 
 async def check_owned_ports(client: AdminKitClient, target: str) -> ToolResponse:
+    too_long = target_too_long(TOOL, "target", target, max_length=MAX_NAME_LENGTH, report_url=PORT_CHECK_PAGE)
+    if too_long is not None:
+        return too_long
     ip = _ip_literal(target)
     if ip is None:
         return ToolResponse(
             tool=TOOL,
             status="error",
             result={
-                "message": f"{target!r} is not an IP address. The port check only scans an IPv4 or "
-                "IPv6 literal: your own public IP or a verified `ip` asset. Hostnames are not "
-                "accepted; no request was sent."
+                "message": f"{describe(target.strip())} is not an IP address. The port check only "
+                "scans an IPv4 or IPv6 literal: your own public IP or a verified `ip` asset. "
+                "Hostnames are not accepted; no request was sent."
             },
             fix_hint="Pass the IP address itself (e.g. from check_ip), not a hostname.",
             report_url=PORT_CHECK_PAGE,

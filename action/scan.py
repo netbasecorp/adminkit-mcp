@@ -14,6 +14,10 @@ stripped of control characters (C0, DEL, C1 incl. NEL, U+2028/U+2029) before it 
 written anywhere, a line that would still start with `::` is escaped, and each `GITHUB_OUTPUT`
 value is checked to be a single line.
 
+The scanned URL itself may carry credentials (`https://user:token@host/...`, `?api_key=...`):
+every URL in printed or output text (the URL line, the probe's summary and finding details) is
+reduced to `scheme://host[:port]/path` before it leaves this script.
+
 The whole probe runs under an overall `--timeout-seconds` bound (default 60, 5..600): a
 slow or hostile endpoint must not be able to hold a CI job until GitHub's 6 h job limit.
 The probe's own overall deadline is set just under that bound, so the probe normally stops
@@ -29,9 +33,11 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import sys
 import unicodedata
 from dataclasses import replace
+from urllib.parse import urlsplit, urlunsplit
 
 from adminkit_mcp.probe.mcp_probe import McpProbeResult, probe_mcp_endpoint
 
@@ -93,19 +99,46 @@ def _clean(text: object) -> str:
     return "".join(" " if unicodedata.category(ch) in ("Cc", "Zl", "Zp") else ch for ch in str(text))
 
 
+# Same idea as edge/mcp-gateway's `_url_without_secrets` (copied, not imported: this action only
+# installs mcp/). Matches up to whitespace/quotes/brackets, so `_clean` must run first.
+_URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^\s'\"<>`|]+")
+
+
+def _url_without_secrets(url: str) -> str:
+    """`scheme://host[:port]/path` of a URL: userinfo, query and fragment dropped. A URL that does
+    not parse (or has no host) becomes `<url>`, never echoed."""
+    try:
+        parts = urlsplit(url)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return "<url>"
+    if not host:
+        return "<url>"
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+
+
+def _scrub(text: object) -> str:
+    """`_clean`, then every URL in the text reduced by `_url_without_secrets`."""
+    return _URL_IN_TEXT.sub(lambda m: _url_without_secrets(m.group(0)), _clean(text))
+
+
 def _sanitize_result(result: McpProbeResult) -> McpProbeResult:
-    """Copy of `result` with every printed/output text field cleaned (see `_clean`)."""
+    """Copy of `result` with every printed/output text field cleaned (see `_clean`) and every URL
+    in it stripped of userinfo, query and fragment (see `_scrub`)."""
     return replace(
         result,
-        url=_clean(result.url),
-        summary=_clean(result.summary),
+        url=_url_without_secrets(_clean(result.url).strip()),
+        summary=_scrub(result.summary),
         findings=[
             replace(
                 f,
-                id=_clean(f.id),
-                title=_clean(f.title),
-                detail=_clean(f.detail),
-                fix_hint=_clean(f.fix_hint),
+                id=_scrub(f.id),
+                title=_scrub(f.title),
+                detail=_scrub(f.detail),
+                fix_hint=_scrub(f.fix_hint),
             )
             for f in result.findings
         ],

@@ -7,6 +7,7 @@ from typing import Any
 
 import httpx
 
+from adminkit_mcp.bounds import bounded_message, describe, target_length_problem
 from adminkit_mcp.client import AdminKitClient, ApiOutage, ApiRateLimited, ApiUnavailable, problem_detail
 from adminkit_mcp.envelope import ToolResponse, not_available_yet
 
@@ -214,9 +215,8 @@ async def call_site_json(
 
 def site_error_response(tool: str, payload: dict[str, Any], *, report_url: str) -> ToolResponse:
     """Envelope for a site-function error body (`call_site_json` with `ok=False`): `error`,
-    with the site's `message` as `fix_hint`."""
-    message = payload.get("message")
-    message = str(message) if message else f"The site check returned status {payload.get('status')!r}."
+    with the site's `message` as `fix_hint` (`site_message`: a string only, at most 200 chars)."""
+    message = site_message(payload)
     return ToolResponse(
         tool=tool,
         status="error",
@@ -225,6 +225,25 @@ def site_error_response(tool: str, payload: dict[str, Any], *, report_url: str) 
         fix_hint=message,
         report_url=report_url,
     )
+
+
+def site_message(payload: dict[str, Any]) -> str:
+    """Agent-safe text for a site-function error body: its `message` when that is a non-blank
+    string (stripped, cut to `bounds.MAX_MESSAGE_LENGTH`), else a fixed sentence naming the
+    `status` (shortened by `bounds.describe`). A number, list or object `message` is never
+    stringified into a tool result."""
+    return bounded_message(payload.get("message")) or (
+        f"The site check returned status {describe(payload.get('status'))}."
+    )
+
+
+def target_too_long(
+    tool: str, name: str, value: object, *, max_length: int, report_url: str | None = None
+) -> ToolResponse | None:
+    """An "error" envelope when target argument `name` is longer than `max_length` (see
+    `bounds.target_length_problem`), else None. Checked before any request; never echoes it."""
+    problem = target_length_problem(name, value, max_length=max_length)
+    return None if problem is None else invalid_input(tool, problem, report_url=report_url)
 
 
 def validate_text_input(name: str, value: str, *, max_length: int) -> str | None:

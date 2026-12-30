@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import httpx
 
+from adminkit_mcp.bounds import MAX_URL_LENGTH
 from adminkit_mcp.client import AdminKitClient, ApiUnavailable
 from adminkit_mcp.envelope import ToolResponse
 from adminkit_mcp.probe.mcp_probe import probe_mcp_endpoint
@@ -18,6 +19,7 @@ from adminkit_mcp.tools._common import (
     api_error_response,
     json_object,
     map_check_result,
+    target_too_long,
     unexpected_body_response,
 )
 
@@ -26,6 +28,9 @@ MCP_CHECK_PAGE = "https://adminkit.net/tools/mcp-check/"
 
 
 async def check_mcp_endpoint(client: AdminKitClient, url: str, allow_private: bool = False) -> ToolResponse:
+    too_long = target_too_long(TOOL, "url", url, max_length=MAX_URL_LENGTH, report_url=MCP_CHECK_PAGE)
+    if too_long is not None:
+        return too_long
     if not allow_private:
         try:
             resp = await client.call_api(

@@ -9,7 +9,7 @@ import httpx
 import pytest
 
 from adminkit_mcp.probe import targets
-from adminkit_mcp.probe.mcp_probe import probe_mcp_endpoint
+from adminkit_mcp.probe.mcp_probe import probe_mcp_endpoint, url_without_secrets
 from adminkit_mcp.probe.targets import probe_url_problem
 
 INVALID_URLS = [
@@ -53,7 +53,8 @@ async def test_invalid_url_is_error_without_network(
     assert result.summary.startswith("invalid URL: ")
     assert result.score is None
     assert result.findings == []
-    assert result.url == url
+    # Reported without credentials; an unparsable URL becomes `<url>`.
+    assert result.url == url_without_secrets(url)
     assert requests == []
     assert dns_calls == []
 

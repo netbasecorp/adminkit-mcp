@@ -6,6 +6,7 @@ tool output.
 
 from __future__ import annotations
 
+import asyncio
 import math
 import re
 from datetime import UTC, datetime
@@ -16,6 +17,7 @@ from typing import Any, Self
 import httpx
 
 from adminkit_mcp import __version__
+from adminkit_mcp.bounds import MAX_MESSAGE_LENGTH, MAX_RESPONSE_BYTES
 from adminkit_mcp.config import Settings
 from adminkit_mcp.ratelimit import RateLimiter
 
@@ -137,7 +139,55 @@ def _body_retry_after(response: httpx.Response) -> int | None:
     return math.ceil(value)
 
 
-_MAX_ERROR_DETAIL = 200
+_MAX_ERROR_DETAIL = MAX_MESSAGE_LENGTH
+
+# Fixed `ApiOutage.detail` texts for the two client-side bounds (never derived from the response).
+RESPONSE_TOO_LARGE = f"response body exceeds {MAX_RESPONSE_BYTES // (1024 * 1024)} MiB"
+DEADLINE_EXCEEDED = "request exceeded its overall timeout"
+
+
+def _declared_too_large(response: httpx.Response) -> bool:
+    declared = response.headers.get("Content-Length", "").strip()
+    # More than 18 digits is over the cap anyway (and stays far below int()'s digit limit).
+    return (
+        declared.isascii()
+        and declared.isdigit()
+        and (len(declared) > 18 or int(declared) > MAX_RESPONSE_BYTES)
+    )
+
+
+def _over_cap(response: httpx.Response) -> None:
+    """A body over `MAX_RESPONSE_BYTES`: `ApiOutage` on a 2xx (there is nothing usable to parse);
+    on any other status the body is dropped (left empty) so the status handling of `call_api` /
+    `call_site` still applies (a 429 stays rate-limited, a 404 unavailable)."""
+    if 200 <= response.status_code < 300:
+        raise ApiOutage(0, RESPONSE_TOO_LARGE)
+    response._content = b""
+
+
+async def _read_capped(response: httpx.Response) -> None:
+    """`response.aread()` that refuses a declared `Content-Length` over the cap before reading and
+    stops as soon as the (decoded) body passes it, so at most one chunk over the cap is held."""
+    if _declared_too_large(response):
+        _over_cap(response)
+        return
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in response.aiter_bytes():
+        total += len(chunk)
+        if total > MAX_RESPONSE_BYTES:
+            _over_cap(response)
+            return
+        chunks.append(chunk)
+    response._content = b"".join(chunks)
+
+
+def _overall_seconds(http: httpx.AsyncClient) -> float | None:
+    """The whole-request budget of `http`: its largest configured timeout phase (all equal to
+    `Settings.timeout_seconds` for `from_settings`), None when it has no timeout at all."""
+    timeout = http.timeout
+    values = [v for v in (timeout.connect, timeout.read, timeout.write, timeout.pool) if v is not None]
+    return max(values) if values else None
 
 
 def problem_detail(response: httpx.Response) -> str | None:
@@ -226,10 +276,11 @@ class AdminKitClient:
     async def call_api(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
         """Call `/v1/...` on the Check API. Raises `ApiUnavailable` on 404/501, `ApiOutage` (a
         subclass of `ApiUnavailable`) on a transport error or any other 5xx, and
-        `ApiRateLimited` on 429 (never retried automatically)."""
+        `ApiRateLimited` on 429 (never retried automatically). The request is bounded by `_send`
+        (overall deadline, 8 MiB body cap), both reported as `ApiOutage`."""
         await self._rate_limiter.acquire()
         try:
-            response = await self._api_client.request(method, path, **kwargs)
+            response = await _send(self._api_client, method, path, **kwargs)
         except httpx.TransportError as exc:
             raise ApiOutage(0, type(exc).__name__) from exc
         if response.status_code in (404, 501):
@@ -248,7 +299,7 @@ class AdminKitClient:
         `ApiRateLimited` on 429."""
         await self._rate_limiter.acquire()
         try:
-            response = await self._site_client.get(path, params=params)
+            response = await _send(self._site_client, "GET", path, params=params)
         except httpx.TransportError as exc:
             raise ApiOutage(0, type(exc).__name__) from exc
         if response.status_code == 429:
@@ -257,3 +308,22 @@ class AdminKitClient:
             raise ApiOutage(response.status_code, error_detail(response), response=response)
         response.raise_for_status()
         return response
+
+
+async def _send(http: httpx.AsyncClient, method: str, path: str, **kwargs: Any) -> httpx.Response:
+    """One request on `http`, bounded in time and size: the client's timeout (per socket
+    operation in httpx) also becomes an overall deadline covering connect, headers and the full
+    body, so a server that trickles bytes cannot hold a tool call open; the body is read through
+    `_read_capped`. Past the deadline, or for a 2xx body over the cap, raises `ApiOutage` with a
+    fixed message."""
+    request = http.build_request(method, path, **kwargs)
+    try:
+        async with asyncio.timeout(_overall_seconds(http)):
+            response = await http.send(request, stream=True)
+            try:
+                await _read_capped(response)
+            finally:
+                await response.aclose()
+    except TimeoutError:
+        raise ApiOutage(0, DEADLINE_EXCEEDED) from None
+    return response

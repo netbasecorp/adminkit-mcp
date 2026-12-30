@@ -18,12 +18,14 @@ from typing import Any
 
 import httpx
 
+from adminkit_mcp.bounds import MAX_NAME_LENGTH
 from adminkit_mcp.client import AdminKitClient, ApiRateLimited, ApiUnavailable
 from adminkit_mcp.envelope import ToolResponse, ToolStatus
 from adminkit_mcp.tools._common import (
     api_error_response,
     json_object,
     map_check_result,
+    target_too_long,
     unexpected_body_response,
 )
 
@@ -33,6 +35,9 @@ _SUB_CHECKS = ("whois", "tls", "http-headers")
 
 
 async def check_domain(client: AdminKitClient, domain: str) -> ToolResponse:
+    too_long = target_too_long(TOOL, "domain", domain, max_length=MAX_NAME_LENGTH, report_url=WHOIS_PAGE)
+    if too_long is not None:
+        return too_long
     results = await asyncio.gather(
         *(_run_sub_check(client, domain, kind) for kind in _SUB_CHECKS), return_exceptions=True
     )

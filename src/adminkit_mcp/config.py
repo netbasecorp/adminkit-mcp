@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ipaddress
 import math
 import os
 from dataclasses import dataclass, replace
+from urllib.parse import urlsplit
 
 from adminkit_mcp.client_ip import IPNetwork, parse_trusted_proxies
 
@@ -57,8 +59,8 @@ class Settings:
     @classmethod
     def from_env(cls) -> Settings:
         return cls(
-            api_base=os.environ.get("ADMINKIT_API_BASE", DEFAULT_API_BASE).rstrip("/"),
-            site_base=os.environ.get("ADMINKIT_SITE_BASE", DEFAULT_SITE_BASE).rstrip("/"),
+            api_base=_env_base_url("ADMINKIT_API_BASE", DEFAULT_API_BASE),
+            site_base=_env_base_url("ADMINKIT_SITE_BASE", DEFAULT_SITE_BASE),
             api_key=os.environ.get("ADMINKIT_API_KEY") or None,
             timeout_seconds=_env_float("ADMINKIT_MCP_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS, minimum=0.0),
             rate_limit_per_second=_env_float(
@@ -99,6 +101,51 @@ def _env_float(name: str, default: float, *, minimum: float, inclusive: bool = F
     if not math.isfinite(value) or value < minimum or (value == minimum and not inclusive):
         raise ValueError(f"{name} must be a finite number {bound}, got {raw!r}")
     return value
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _env_base_url(name: str, default: str) -> str:
+    """A base URL from env var `name` (or `default` when unset/blank), trailing `/` stripped.
+
+    It must be `https://host[:port][/path]`, or `http://` only for a loopback host (localhost,
+    127.0.0.0/8, ::1: a local stack in development), with no userinfo, query or fragment, so the
+    `X-API-Key` header can never travel in clear text to a remote host. Anything else raises
+    `ValueError` naming the variable; the value itself is not repeated (it may carry
+    credentials in its userinfo)."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    rule = (
+        "must be an https:// URL (http:// only for localhost/127.0.0.1/[::1]) "
+        "without userinfo, query or fragment"
+    )
+    try:
+        parts = urlsplit(raw)
+        port_ok = parts.port is None or parts.port > 0
+    except ValueError:
+        raise ValueError(f"{name} {rule}; the value set does not parse as a URL") from None
+    host = (parts.hostname or "").lower()
+    if (
+        not host
+        or not port_ok
+        or "@" in parts.netloc
+        or parts.query
+        or parts.fragment
+        or "?" in raw
+        or "#" in raw
+        or parts.scheme not in ("https", "http")
+        or (parts.scheme == "http" and not _is_loopback_host(host))
+    ):
+        raise ValueError(f"{name} {rule}.")
+    return raw.rstrip("/")
 
 
 def _env_int(name: str, default: int, *, minimum: int) -> int:

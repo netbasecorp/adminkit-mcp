@@ -31,10 +31,10 @@ import asyncio
 import json
 import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any, Literal
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -147,6 +147,118 @@ class McpProbeResult:
             "findings": [f.to_dict() for f in self.findings],
             "evidence": self.evidence,
         }
+
+
+# A URL inside free text (summary, finding text, evidence strings). Matches up to whitespace,
+# quotes, brackets, backticks and `|`; same pattern as the GitHub Action's own scrub.
+_URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^\s'\"<>`|]+")
+# Query parameter names (lower-cased substrings) that look like they carry a credential.
+_SECRET_QUERY_HINTS = ("token", "key", "secret", "passw", "auth", "sig")
+
+
+def url_without_secrets(url: str) -> str:
+    """`scheme://host[:port]/path` of a URL: userinfo, query and fragment dropped. A URL that does
+    not parse (or has no host) becomes `<url>`, never echoed. Every URL the probe reports (result
+    `url`, summary, finding text, evidence) goes through this; the probe still connects to the URL
+    as given."""
+    try:
+        parts = urlsplit(url.strip())
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return "<url>"
+    if not host:
+        return "<url>"
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+
+
+def _url_credentials(url: str) -> list[str]:
+    """Where the scanned URL carries credential-looking parts ("user info", "query string"); the
+    values and parameter names themselves are never returned."""
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return []
+    found = []
+    if "@" in parts.netloc:
+        found.append("user info")
+    keys = [key.lower() for key, _ in parse_qsl(parts.query, keep_blank_values=True)]
+    if any(hint in key for key in keys for hint in _SECRET_QUERY_HINTS):
+        found.append("query string")
+    return found
+
+
+def _credentials_finding(url: str) -> McpFinding | None:
+    found = _url_credentials(url)
+    if not found:
+        return None
+    return McpFinding(
+        id="mcp.credentials_in_url",
+        severity="low",
+        title="The scanned URL carries credentials",
+        detail=f"The URL has credentials in its {' and '.join(found)} (values not shown): "
+        "credentials in the URL travel in logs and history; use a header.",
+        fix_hint="Send the credential in an Authorization header (e.g. an OAuth bearer token) "
+        "instead of the URL, and rotate any credential that was put in a URL.",
+    )
+
+
+class _UrlScrubber:
+    """Replaces every URL in a text by `url_without_secrets`. The scanned URL itself (and its
+    `scheme://netloc` origin) is replaced verbatim first, so a URL the text pattern would cut
+    short (a space or quote in its user info) cannot leave a fragment behind."""
+
+    def __init__(self, url: str) -> None:
+        self._literals: list[tuple[str, str]] = []
+        clean = url_without_secrets(url)
+        if url and url != clean:
+            self._literals.append((url, clean))
+        try:
+            parts = urlsplit(url.strip())
+        except ValueError:
+            return
+        origin = f"{parts.scheme}://{parts.netloc}"
+        clean_origin = url_without_secrets(origin)
+        if parts.netloc and origin != clean_origin and clean_origin != "<url>":
+            self._literals.append((origin, clean_origin.rstrip("/")))
+
+    def text(self, value: str) -> str:
+        for literal, clean in self._literals:
+            value = value.replace(literal, clean)
+        return _URL_IN_TEXT.sub(lambda m: url_without_secrets(m.group(0)), value)
+
+    def value(self, value: Any) -> Any:
+        if isinstance(value, str):
+            return self.text(value)
+        if isinstance(value, dict):
+            return {k: self.value(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self.value(v) for v in value]
+        return value
+
+
+def _scrubbed(url: str, result: McpProbeResult) -> McpProbeResult:
+    """`result` with the scanned URL reduced by `url_without_secrets` and every URL in its summary,
+    finding text and evidence strings reduced the same way."""
+    scrub = _UrlScrubber(url)
+    return replace(
+        result,
+        url=url_without_secrets(url),
+        summary=scrub.text(result.summary),
+        findings=[
+            replace(
+                f,
+                id=scrub.text(f.id),
+                title=scrub.text(f.title),
+                detail=scrub.text(f.detail),
+                fix_hint=scrub.text(f.fix_hint),
+            )
+            for f in result.findings
+        ],
+        evidence=scrub.value(result.evidence),
+    )
 
 
 # What `json.loads` raises for a body that is not usable JSON. RecursionError: CPython's decoder
@@ -376,7 +488,26 @@ async def probe_mcp_endpoint(
 
     A URL that is not http(s) or does not parse (bad IPv6 literal, port out of range, no
     host) is reported as an `error` result ("invalid URL: ...") without any network access.
+
+    The result never echoes credentials from `url`: its `url`, summary, finding text and
+    evidence carry every URL as `scheme://host[:port]/path` (see `url_without_secrets`), and a
+    URL with user info or a credential-like query parameter adds `mcp.credentials_in_url`.
     """
+    result = await _probe_mcp_endpoint(
+        url, client=client, allow_private=allow_private, timeout=timeout, deadline=deadline, limits=limits
+    )
+    return _scrubbed(url, result)
+
+
+async def _probe_mcp_endpoint(
+    url: str,
+    *,
+    client: httpx.AsyncClient | None,
+    allow_private: bool,
+    timeout: float,
+    deadline: float,
+    limits: ProbeLimits | None,
+) -> McpProbeResult:
     problem = probe_url_problem(url)
     if problem is not None:
         return _error(url, f"invalid URL: {problem}")
@@ -456,6 +587,10 @@ async def _probe(url: str, ctx: _ProbeContext) -> McpProbeResult:
                 "in clear text.",
             )
         )
+
+    credentials = _credentials_finding(url)
+    if credentials is not None:
+        findings.append(credentials)
 
     oauth_meta = await _discover_oauth_metadata(url, ctx)
     if oauth_meta:
