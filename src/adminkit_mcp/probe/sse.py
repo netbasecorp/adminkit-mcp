@@ -7,6 +7,11 @@ Only reads `event:`/`data:` fields; this is a probe, not a general SSE client. S
 Everything read from the probed server is capped: `iter_capped_lines` bounds each line and the
 whole stream, `iter_sse_events(max_event_bytes=...)` bounds each event, so an endless or
 oversize stream raises `StreamLimitError` instead of growing memory.
+
+The caps count bytes as they arrive on the wire: the probe asks for `Accept-Encoding: identity`
+(`IDENTITY_ENCODING`) and `identity_body` refuses a compressed body before reading it. httpx
+inflates each compressed network read with no limit, so counting decoded bytes would let one
+small gzip read become tens of MiB before any cap fired (a gzip bomb).
 """
 
 from __future__ import annotations
@@ -14,14 +19,39 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import dataclass
 
+import httpx
+
+#: Request header asking the server not to compress its reply.
+IDENTITY_ENCODING = {"Accept-Encoding": "identity"}
+
 
 class StreamLimitError(Exception):
     """A byte cap was reached while reading a stream; `limit` names which one."""
 
-    def __init__(self, limit: str, cap: int) -> None:
-        super().__init__(f"{limit} cap of {cap} bytes reached")
+    def __init__(self, limit: str, cap: int, message: str | None = None) -> None:
+        super().__init__(message or f"{limit} cap of {cap} bytes reached")
         self.limit = limit
         self.cap = cap
+
+
+class EncodedBodyError(StreamLimitError):
+    """The server compressed its reply although the probe asked for identity: not read at all."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "content_encoding", 0, "response uses a Content-Encoding other than identity; body not read"
+        )
+
+
+def identity_body(resp: httpx.Response) -> AsyncIterator[bytes]:
+    """`resp`'s body exactly as received, for the byte caps to count. Raises `EncodedBodyError` up
+    front when `Content-Encoding` is anything but absent or `identity` (the header value is
+    server-controlled and never repeated); otherwise httpx's identity decoder passes the wire bytes
+    through unchanged, so nothing is ever decompressed."""
+    encoding = resp.headers.get("content-encoding", "").strip().lower()
+    if encoding not in ("", "identity"):
+        raise EncodedBodyError()
+    return resp.aiter_bytes()
 
 
 @dataclass

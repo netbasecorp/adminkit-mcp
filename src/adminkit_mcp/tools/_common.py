@@ -10,6 +10,7 @@ import httpx
 from adminkit_mcp.bounds import bounded_message, describe, target_length_problem
 from adminkit_mcp.client import AdminKitClient, ApiOutage, ApiRateLimited, ApiUnavailable, problem_detail
 from adminkit_mcp.envelope import ToolResponse, not_available_yet
+from adminkit_mcp.jsonbody import response_json
 
 
 def map_check_result(
@@ -73,7 +74,7 @@ def json_object(response: httpx.Response) -> dict[str, Any] | None:
     HTML page) or not an object, so callers can answer the standard error envelope instead of
     letting `JSONDecodeError`/`AttributeError` escape."""
     try:
-        payload = response.json()
+        payload = response_json(response)
     except ValueError:
         return None
     return payload if isinstance(payload, dict) else None
@@ -170,7 +171,7 @@ def site_error_body(response: httpx.Response | None) -> dict[str, Any] | None:
     if response is None:
         return None
     try:
-        payload = response.json()
+        payload = response_json(response)
     except ValueError:
         return None
     if not isinstance(payload, dict):
@@ -204,7 +205,7 @@ async def call_site_json(
             body = {"status": "http-error", "message": f"The AdminKit site answered HTTP {code} for {path}."}
         return body, False
     try:
-        payload = resp.json()
+        payload = response_json(resp)
     except ValueError:
         return {
             "status": "invalid-response",

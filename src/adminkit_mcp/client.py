@@ -19,6 +19,7 @@ import httpx
 from adminkit_mcp import __version__
 from adminkit_mcp.bounds import MAX_MESSAGE_LENGTH, MAX_RESPONSE_BYTES
 from adminkit_mcp.config import Settings
+from adminkit_mcp.jsonbody import response_json
 from adminkit_mcp.ratelimit import RateLimiter
 
 API_KEY_HEADER = "X-API-Key"
@@ -126,7 +127,7 @@ def _retry_after_header(raw: str | None, *, now: datetime | None) -> int | None:
 
 def _body_retry_after(response: httpx.Response) -> int | None:
     try:
-        payload = response.json()
+        payload = response_json(response)
     except ValueError:
         return None
     if not isinstance(payload, dict):
@@ -141,8 +142,9 @@ def _body_retry_after(response: httpx.Response) -> int | None:
 
 _MAX_ERROR_DETAIL = MAX_MESSAGE_LENGTH
 
-# Fixed `ApiOutage.detail` texts for the two client-side bounds (never derived from the response).
+# Fixed `ApiOutage.detail` texts for the client-side bounds (never derived from the response).
 RESPONSE_TOO_LARGE = f"response body exceeds {MAX_RESPONSE_BYTES // (1024 * 1024)} MiB"
+RESPONSE_ENCODED = "response body uses a Content-Encoding other than identity"
 DEADLINE_EXCEEDED = "request exceeded its overall timeout"
 
 
@@ -156,18 +158,31 @@ def _declared_too_large(response: httpx.Response) -> bool:
     )
 
 
-def _over_cap(response: httpx.Response) -> None:
-    """A body over `MAX_RESPONSE_BYTES`: `ApiOutage` on a 2xx (there is nothing usable to parse);
-    on any other status the body is dropped (left empty) so the status handling of `call_api` /
-    `call_site` still applies (a 429 stays rate-limited, a 404 unavailable)."""
+def _is_encoded(response: httpx.Response) -> bool:
+    return response.headers.get("Content-Encoding", "").strip().lower() not in ("", "identity")
+
+
+def _over_cap(response: httpx.Response, detail: str = RESPONSE_TOO_LARGE) -> None:
+    """A body over `MAX_RESPONSE_BYTES` (or one that cannot be bounded, `RESPONSE_ENCODED`):
+    `ApiOutage` on a 2xx (there is nothing usable to parse); on any other status the body is
+    dropped (left empty) so the status handling of `call_api` / `call_site` still applies (a 429
+    stays rate-limited, a 404 unavailable)."""
     if 200 <= response.status_code < 300:
-        raise ApiOutage(0, RESPONSE_TOO_LARGE)
+        raise ApiOutage(0, detail)
     response._content = b""
 
 
 async def _read_capped(response: httpx.Response) -> None:
     """`response.aread()` that refuses a declared `Content-Length` over the cap before reading and
-    stops as soon as the (decoded) body passes it, so at most one chunk over the cap is held."""
+    stops as soon as the body passes it, so at most one chunk over the cap is held.
+
+    The bytes counted are the bytes on the wire: `_send` asks for `Accept-Encoding: identity`,
+    and a body with any other `Content-Encoding` is refused unread like an oversize one (so httpx
+    never picks a decompressor), because httpx inflates each compressed read with no limit and a
+    gzip bomb would blow far past the cap inside one decoded chunk."""
+    if _is_encoded(response):
+        _over_cap(response, RESPONSE_ENCODED)
+        return
     if _declared_too_large(response):
         _over_cap(response)
         return
@@ -196,7 +211,7 @@ def problem_detail(response: httpx.Response) -> str | None:
     not a JSON object or carries neither as a string -- a FastAPI 422 `detail` list or any other
     non-string is never repr()'d into a tool result."""
     try:
-        payload = response.json()
+        payload = response_json(response)
     except ValueError:
         return None
     if not isinstance(payload, dict):
@@ -235,7 +250,9 @@ class AdminKitClient:
 
     @classmethod
     def from_settings(cls, settings: Settings) -> Self:
-        headers = {"User-Agent": USER_AGENT}
+        # `_send` forces identity on every request anyway; set here too so the clients' own
+        # defaults never offer a compressed reply (httpx's default is gzip, deflate, br, zstd).
+        headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "identity"}
         if settings.api_key:
             headers[API_KEY_HEADER] = settings.api_key
         api_client = httpx.AsyncClient(
@@ -243,7 +260,7 @@ class AdminKitClient:
         )
         site_client = httpx.AsyncClient(
             base_url=settings.site_base,
-            headers={"User-Agent": USER_AGENT},
+            headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"},
             timeout=settings.timeout_seconds,
         )
         # At least one token of burst: a bucket smaller than one token (rate < 1/s) never
@@ -314,9 +331,11 @@ async def _send(http: httpx.AsyncClient, method: str, path: str, **kwargs: Any) 
     """One request on `http`, bounded in time and size: the client's timeout (per socket
     operation in httpx) also becomes an overall deadline covering connect, headers and the full
     body, so a server that trickles bytes cannot hold a tool call open; the body is read through
-    `_read_capped`. Past the deadline, or for a 2xx body over the cap, raises `ApiOutage` with a
-    fixed message."""
-    request = http.build_request(method, path, **kwargs)
+    `_read_capped`. Past the deadline, or for a 2xx body over the cap (or compressed despite the
+    `Accept-Encoding: identity` sent here), raises `ApiOutage` with a fixed message."""
+    headers = httpx.Headers(kwargs.pop("headers", None))
+    headers["Accept-Encoding"] = "identity"
+    request = http.build_request(method, path, headers=headers, **kwargs)
     try:
         async with asyncio.timeout(_overall_seconds(http)):
             response = await http.send(request, stream=True)

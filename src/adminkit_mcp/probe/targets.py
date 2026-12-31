@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import ipaddress
 import re
 import socket
@@ -128,6 +129,27 @@ _resolver_slots: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Se
     weakref.WeakKeyDictionary()
 )
 
+# The pool is shared by every hosted caller, so one client sending names under a zone that never
+# answers could otherwise hold all of it and make every other caller's names "unresolvable".
+# Each client (the hosted rate-limit key, set per request in `RESOLVER_CLIENT` by the hosted
+# middleware) may therefore have at most this many lookups in flight, counted like the global
+# slots: from the moment it asks until the blocking call really returns. One more is refused at
+# once with `ResolverBusyError`, never queued. Outside hosted mode the key is None: no
+# per-client cap, only the global one.
+RESOLVER_PER_CLIENT_LIMIT = 2
+RESOLVER_CLIENT: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "adminkit_resolver_client", default=None
+)
+_client_lookups: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, int]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+class ResolverBusyError(OSError):
+    """This client already has `RESOLVER_PER_CLIENT_LIMIT` lookups in flight; retry later.
+    An `OSError` like every other lookup failure, so callers that only know "unresolvable" still
+    fail closed; hosted classification reports it as its own, retryable verdict."""
+
 
 def _system_getaddrinfo(host: str, port: None) -> list[Any]:
     """The blocking lookup run on `_RESOLVER_POOL` (looked up at call time, so tests can fake it)."""
@@ -142,10 +164,41 @@ def _slots(loop: asyncio.AbstractEventLoop) -> asyncio.Semaphore:
     return slots
 
 
-def _release_when_done(loop: asyncio.AbstractEventLoop, slots: asyncio.Semaphore) -> Callable[[Any], None]:
+def _take_client_slot(loop: asyncio.AbstractEventLoop, host: str) -> Callable[[], None]:
+    """Counts one lookup for the current `RESOLVER_CLIENT` (refusing it over the per-client cap)
+    and returns the matching release; a no-op pair when there is no client key."""
+    key = RESOLVER_CLIENT.get()
+    if key is None:
+        return lambda: None
+    counts = _client_lookups.get(loop)
+    if counts is None:
+        counts = _client_lookups[loop] = {}
+    if counts.get(key, 0) >= RESOLVER_PER_CLIENT_LIMIT:
+        raise ResolverBusyError(
+            f"not resolving {host!r}: this client already has {RESOLVER_PER_CLIENT_LIMIT} lookups in flight"
+        )
+    counts[key] = counts.get(key, 0) + 1
+
+    def release() -> None:
+        left = counts.get(key, 0) - 1
+        if left > 0:
+            counts[key] = left
+        else:
+            counts.pop(key, None)
+
+    return release
+
+
+def _release_when_done(
+    loop: asyncio.AbstractEventLoop, slots: asyncio.Semaphore, release_client: Callable[[], None]
+) -> Callable[[Any], None]:
+    def release_both() -> None:
+        slots.release()
+        release_client()
+
     def release(_future: Any) -> None:
         with contextlib.suppress(RuntimeError):  # the loop closed while the lookup still blocked
-            loop.call_soon_threadsafe(slots.release)
+            loop.call_soon_threadsafe(release_both)
 
     return release
 
@@ -153,6 +206,8 @@ def _release_when_done(loop: asyncio.AbstractEventLoop, slots: asyncio.Semaphore
 async def _resolve(host: str) -> list[str]:
     loop = asyncio.get_running_loop()
     slots = _slots(loop)
+    release_client = _take_client_slot(loop, host)
+    submitted = False
     try:
         async with asyncio.timeout(RESOLVE_TIMEOUT_SECONDS):
             await slots.acquire()
@@ -161,7 +216,8 @@ async def _resolve(host: str) -> list[str]:
             except BaseException:
                 slots.release()
                 raise
-            job.add_done_callback(_release_when_done(loop, slots))
+            submitted = True
+            job.add_done_callback(_release_when_done(loop, slots, release_client))
             infos = await asyncio.wrap_future(job)
     except UnicodeError as exc:
         # The IDNA codec getaddrinfo encodes `host` with rejects empty or over-long labels
@@ -169,6 +225,9 @@ async def _resolve(host: str) -> list[str]:
         raise OSError(f"invalid hostname {host!r}: {exc}") from exc
     except TimeoutError as exc:
         raise OSError(f"resolving {host!r} timed out after {RESOLVE_TIMEOUT_SECONDS:g} s") from exc
+    finally:
+        if not submitted:  # never reached the pool: nothing else will release the client's slot
+            release_client()
     return list(dict.fromkeys(str(info[4][0]) for info in infos))
 
 
@@ -193,7 +252,7 @@ _LABEL_RE = re.compile(r"^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$")
 # "0x7f.1", "2130706433"), never a real TLD, and resolvers would turn it into an address.
 _NUMERIC_LABEL_RE = re.compile(r"^(?:\d+|0x[0-9a-f]*)$")
 
-HostedTargetVerdict = Literal["public", "private", "invalid", "unresolvable"]
+HostedTargetVerdict = Literal["public", "private", "invalid", "unresolvable", "busy"]
 
 
 # Characters allowed in the authority (host[:port]) of a hosted target: DNS label characters,
@@ -322,9 +381,10 @@ async def classify_hosted_target(value: str) -> tuple[HostedTargetVerdict, str |
     closed: returns the verdict and the normalised host. `invalid` = the argument does not
     parse to a host at all; `unresolvable` = a well-formed hostname with no address (DNS
     failure or empty answer); `private` = a local name, a private literal, or ANY resolved
-    address non-public; otherwise `public`. Unlike `resolve_host_is_private` (used by
-    self-hosted probing, whose pinned HTTP backend re-checks every connection anyway), an
-    unresolvable name is never reported as public here."""
+    address non-public; `busy` = not looked up because this client already has
+    `RESOLVER_PER_CLIENT_LIMIT` lookups in flight (retryable); otherwise `public`. Unlike
+    `resolve_host_is_private` (used by self-hosted probing, whose pinned HTTP backend re-checks
+    every connection anyway), an unresolvable name is never reported as public here."""
     host = normalize_target_host(value)
     if host is None:
         return "invalid", None
@@ -338,6 +398,8 @@ async def classify_hosted_target(value: str) -> tuple[HostedTargetVerdict, str |
         return "private", host
     try:
         addresses = await _resolve(host)
+    except ResolverBusyError:
+        return "busy", host
     except (OSError, UnicodeError):
         return "unresolvable", host
     if not addresses:

@@ -19,6 +19,7 @@ import httpx
 
 from adminkit_mcp.client import AdminKitClient, ApiUnavailable
 from adminkit_mcp.envelope import ToolResponse
+from adminkit_mcp.jsonbody import response_json
 from adminkit_mcp.tools._assets import (
     ASSETS_PAGE,
     INVALID_VALUE_HINT,
@@ -44,7 +45,7 @@ async def list_assets(client: AdminKitClient) -> ToolResponse:
         return map_error(TOOL, exc.response, action="listing assets")
 
     try:
-        payload = resp.json()
+        payload = response_json(resp)
     except ValueError:
         payload = None
     raw_assets = payload.get("assets") if isinstance(payload, dict) else None

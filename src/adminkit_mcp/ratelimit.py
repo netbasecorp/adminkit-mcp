@@ -67,9 +67,10 @@ class PerClientRateLimiter:
     `max_keys` bounds memory on a long-running hosted process: buckets live in an LRU
     `OrderedDict`, and once it holds `max_keys` buckets a new key evicts only the
     least-recently-used one. Every `allow` call (allowed or refused) marks its key as
-    recently used, so a client hammering the endpoint keeps its own (empty) bucket alive and
-    cannot reset it by flooding the map with other keys; the key being served is never the
-    one evicted."""
+    recently used, and the key being served is never the one evicted. That is not a hard
+    guarantee: a bucket is dropped once `max_keys` other keys have arrived since its last
+    request, and the client then starts again with a full burst, so a flood of distinct keys can
+    reset an idle throttled client."""
 
     def __init__(self, rate: float, burst: float | None = None, *, max_keys: int = 10_000) -> None:
         if max_keys <= 0:

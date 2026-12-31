@@ -43,7 +43,13 @@ from adminkit_mcp.bounds import MAX_NAME_LENGTH, MAX_URL_LENGTH, describe, targe
 from adminkit_mcp.client_ip import ClientIpPolicy
 from adminkit_mcp.config import Settings
 from adminkit_mcp.envelope import ToolResponse
-from adminkit_mcp.probe.targets import classify_hosted_target, normalize_target_url
+from adminkit_mcp.probe.targets import (
+    RESOLVE_TIMEOUT_SECONDS,
+    RESOLVER_CLIENT,
+    RESOLVER_PER_CLIENT_LIMIT,
+    classify_hosted_target,
+    normalize_target_url,
+)
 from adminkit_mcp.ratelimit import PerClientRateLimiter
 
 
@@ -115,6 +121,21 @@ def _skipped(tool: str, message: str, report_url: str | None) -> ToolResponse:
     )
 
 
+def _busy(tool: str, host: str | None, report_url: str | None) -> ToolResponse:
+    return ToolResponse(
+        tool=tool,
+        status="error",
+        result={
+            "message": f"The public hosted endpoint did not check {describe(host)} yet: it is already "
+            f"resolving {RESOLVER_PER_CLIENT_LIMIT} other names for this client.",
+            "retryable": True,
+        },
+        fix_hint=f"Retry in a few seconds (each lookup takes at most {RESOLVE_TIMEOUT_SECONDS:g} s), "
+        "or wait for your other calls to finish.",
+        report_url=report_url,
+    )
+
+
 async def _refusal(
     tool: str, host_or_url: str, *, report_url: str | None, require_resolvable: bool, is_url: bool
 ) -> tuple[ToolResponse | None, str | None]:
@@ -127,6 +148,10 @@ async def _refusal(
             tool=tool, status="error", result={"message": too_long}, report_url=report_url
         ), None
     verdict, host = await classify_hosted_target(host_or_url)
+    if verdict == "busy":
+        # Refused whatever `require_resolvable` says: the name was never vetted, so letting it
+        # through would skip the private-address check (fail closed, but say it is retryable).
+        return _busy(tool, host, report_url), host
     if verdict == "public" or (verdict == "unresolvable" and not require_resolvable):
         return None, host
     if verdict == "private":
@@ -178,7 +203,9 @@ class ClientRateLimitMiddleware:
     `Retry-After` header in whole seconds, >= 1, from that client's token bucket), without
     touching the request body (so it never interferes with the size-cap middleware the MCP
     SDK already wires in via `max_request_body_size`). The client is identified by
-    `scope_client_ip` under `policy` (default: the TCP peer, no forwarding header trusted)."""
+    `scope_client_ip` under `policy` (default: the TCP peer, no forwarding header trusted).
+    The same key is set in `RESOLVER_CLIENT` for the rest of the request, so the hosted target
+    guard can cap how many DNS lookups one client holds in the shared resolver pool."""
 
     def __init__(
         self, app: ASGIApp, limiter: PerClientRateLimiter, policy: ClientIpPolicy | None = None
@@ -205,7 +232,11 @@ class ClientRateLimitMiddleware:
             )
             await response(scope, receive, send)
             return
-        await self._app(scope, receive, send)
+        token = RESOLVER_CLIENT.set(client_key)
+        try:
+            await self._app(scope, receive, send)
+        finally:
+            RESOLVER_CLIENT.reset(token)
 
 
 def hosted_transport_security(allowed_hosts: tuple[str, ...]) -> TransportSecuritySettings:

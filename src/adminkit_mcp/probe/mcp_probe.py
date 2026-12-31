@@ -38,8 +38,14 @@ from urllib.parse import parse_qsl, urljoin, urlsplit, urlunsplit
 
 import httpx
 
-from adminkit_mcp import __version__
-from adminkit_mcp.probe.sse import StreamLimitError, iter_capped_lines, iter_sse_events
+from adminkit_mcp import __version__, jsonbody
+from adminkit_mcp.probe.sse import (
+    IDENTITY_ENCODING,
+    StreamLimitError,
+    identity_body,
+    iter_capped_lines,
+    iter_sse_events,
+)
 from adminkit_mcp.probe.targets import (
     PrivateTargetError,
     check_target_allowed,
@@ -261,12 +267,9 @@ def _scrubbed(url: str, result: McpProbeResult) -> McpProbeResult:
     )
 
 
-# What `json.loads` raises for a body that is not usable JSON. RecursionError: CPython's decoder
-# recurses per nesting level, so a server-sent b"[" * 100_000 exceeds the recursion limit; that
-# is just invalid JSON from the probe's point of view, never a crash. ValueError (the base of
-# JSONDecodeError and UnicodeDecodeError) also covers an integer literal longer than the
-# int max-str-digits limit (4300), which json.loads rejects with a plain ValueError.
-_INVALID_JSON: tuple[type[Exception], ...] = (ValueError, RecursionError)
+# Server-sent JSON is parsed with `jsonbody.loads`, which raises only ValueError: a body nested
+# deeper than the decoder's recursion limit (b"[" * 100_000) is just invalid JSON from the probe's
+# point of view, never a crash.
 
 
 # Server-controlled documents (`serverInfo`, `protocolVersion`, OAuth metadata) are kept only as
@@ -761,7 +764,10 @@ async def _request(
 ) -> _Reply:
     """One request with a capped, streamed body read (only for 200 replies, or the listed error
     statuses whose JSON-RPC error body matters). Raises httpx errors."""
-    async with ctx.client.stream(method, url, headers=headers, content=content, timeout=ctx.timeout) as resp:
+    wire_headers = {**headers, **IDENTITY_ENCODING}
+    async with ctx.client.stream(
+        method, url, headers=wire_headers, content=content, timeout=ctx.timeout
+    ) as resp:
         data = (
             await _read_json_body(ctx, hop, resp, expect_id=expect_id)
             if read_body and (resp.status_code == 200 or resp.status_code in read_error_statuses)
@@ -824,7 +830,7 @@ async def _read_json_body(
     try:
         if _is_event_stream(resp):
             lines = iter_capped_lines(
-                resp.aiter_bytes(),
+                identity_body(resp),
                 max_line_bytes=limits.max_sse_event_bytes,
                 max_total_bytes=limits.max_sse_stream_bytes,
             )
@@ -834,8 +840,8 @@ async def _read_json_body(
                     if not ev.data.strip():
                         continue
                     try:
-                        data = json.loads(ev.data)
-                    except _INVALID_JSON:
+                        data = jsonbody.loads(ev.data)
+                    except ValueError:
                         continue
                     if expect_id is None or _is_response_to(data, expect_id):
                         return data
@@ -843,15 +849,15 @@ async def _read_json_body(
                 await events.aclose()
             return None
         body = bytearray()
-        async for chunk in resp.aiter_bytes():
+        async for chunk in identity_body(resp):
             body += chunk
             if len(body) > limits.max_body_bytes:
                 raise StreamLimitError("body_bytes", limits.max_body_bytes)
-        return json.loads(bytes(body))
+        return jsonbody.loads(bytes(body))
     except StreamLimitError as exc:
         ctx.note_limit(hop, exc.limit, str(exc))
         return None
-    except _INVALID_JSON:
+    except ValueError:
         return None
 
 
@@ -1135,7 +1141,7 @@ async def _legacy_session(url: str, ctx: _ProbeContext, progress: _LegacyProgres
     sse_url = url if url.rstrip("/").endswith("/sse") else origin + "/sse"
     limits = ctx.limits
     async with ctx.client.stream(
-        "GET", sse_url, headers={"Accept": "text/event-stream"}, timeout=ctx.timeout
+        "GET", sse_url, headers={"Accept": "text/event-stream", **IDENTITY_ENCODING}, timeout=ctx.timeout
     ) as resp:
         if resp.status_code in (401, 403):
             return _TransportResult(
@@ -1156,7 +1162,7 @@ async def _legacy_session(url: str, ctx: _ProbeContext, progress: _LegacyProgres
             sse_status=resp.status_code,
         )
         lines = iter_capped_lines(
-            resp.aiter_bytes(),
+            identity_body(resp),
             max_line_bytes=limits.max_sse_event_bytes,
             max_total_bytes=limits.max_sse_stream_bytes,
         )
@@ -1256,8 +1262,8 @@ async def _read_matching_message(events: Any, *, expect_id: int, max_events: int
         seen += 1
         if ev.event == "message":
             try:
-                data = json.loads(ev.data)
-            except _INVALID_JSON:
+                data = jsonbody.loads(ev.data)
+            except ValueError:
                 continue
             if _is_response_to(data, expect_id):
                 return data
