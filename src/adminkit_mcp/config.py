@@ -5,10 +5,11 @@ from __future__ import annotations
 import ipaddress
 import math
 import os
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from urllib.parse import urlsplit
 
 from adminkit_mcp.client_ip import IPNetwork, parse_trusted_proxies
+from adminkit_mcp.upstream import DEFAULT_HOSTED_UPSTREAM_PER_MINUTE
 
 DEFAULT_API_BASE = "https://api.adminkit.net"
 DEFAULT_SITE_BASE = "https://adminkit.net"
@@ -39,7 +40,8 @@ DEFAULT_HOSTED_ALLOWED_HOSTS: tuple[str, ...] = (
 class Settings:
     api_base: str = DEFAULT_API_BASE
     site_base: str = DEFAULT_SITE_BASE
-    api_key: str | None = None
+    # Keys never appear in repr() (and so not in a logged Settings or a traceback's locals).
+    api_key: str | None = field(default=None, repr=False)
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     rate_limit_per_second: float = DEFAULT_RATE_LIMIT_PER_SECOND
     allow_private_targets: bool = False
@@ -55,9 +57,19 @@ class Settings:
     # rate limit (`client_ip.ClientIpPolicy`); from the comma-separated CIDR list
     # ADMINKIT_MCP_TRUSTED_PROXIES. Empty (the default) = trust no proxy, key on the peer.
     hosted_trusted_proxies: tuple[IPNetwork, ...] = ()
+    # Opt-in service key for the hosted endpoint only (ADMINKIT_MCP_HOSTED_API_KEY), so hosted
+    # users stop sharing the platform's anonymous per-IP limit. Separate from `api_key` on
+    # purpose: `for_hosted_http` drops ADMINKIT_API_KEY and forwards only this one.
+    hosted_api_key: str | None = field(default=None, repr=False)
+    # Global budget of Check API calls per minute in hosted mode (`upstream.UpstreamBudget`):
+    # None = default (DEFAULT_HOSTED_UPSTREAM_PER_MINUTE without a service key, unlimited with
+    # one), math.inf = unlimited (ADMINKIT_MCP_HOSTED_UPSTREAM_PER_MINUTE=unlimited, only
+    # accepted with a service key). Resolved by `hosted_upstream_budget_per_minute`.
+    hosted_upstream_per_minute: float | None = None
 
     @classmethod
     def from_env(cls) -> Settings:
+        hosted_api_key = os.environ.get("ADMINKIT_MCP_HOSTED_API_KEY", "").strip() or None
         return cls(
             api_base=_env_base_url("ADMINKIT_API_BASE", DEFAULT_API_BASE),
             site_base=_env_base_url("ADMINKIT_SITE_BASE", DEFAULT_SITE_BASE),
@@ -82,6 +94,8 @@ class Settings:
             ),
             hosted_allowed_hosts=_parse_host_list(os.environ.get("ADMINKIT_MCP_ALLOWED_HOSTS", "")),
             hosted_trusted_proxies=parse_trusted_proxies(os.environ.get("ADMINKIT_MCP_TRUSTED_PROXIES", "")),
+            hosted_api_key=hosted_api_key,
+            hosted_upstream_per_minute=_env_upstream_per_minute(has_service_key=hosted_api_key is not None),
         )
 
 
@@ -101,6 +115,29 @@ def _env_float(name: str, default: float, *, minimum: float, inclusive: bool = F
     if not math.isfinite(value) or value < minimum or (value == minimum and not inclusive):
         raise ValueError(f"{name} must be a finite number {bound}, got {raw!r}")
     return value
+
+
+def _env_upstream_per_minute(*, has_service_key: bool) -> float | None:
+    """ADMINKIT_MCP_HOSTED_UPSTREAM_PER_MINUTE: blank = default (None), `unlimited` = math.inf
+    (only with a service key: an anonymous endpoint without a budget is exactly the starvation
+    problem it exists to prevent), else a finite number > 0."""
+    name = "ADMINKIT_MCP_HOSTED_UPSTREAM_PER_MINUTE"
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    if raw.lower() == "unlimited":
+        if not has_service_key:
+            raise ValueError(f"{name}=unlimited needs ADMINKIT_MCP_HOSTED_API_KEY to be set")
+        return math.inf
+    return _env_float(name, DEFAULT_HOSTED_UPSTREAM_PER_MINUTE, minimum=0.0)
+
+
+def hosted_upstream_budget_per_minute(settings: Settings) -> float | None:
+    """The hosted global upstream budget per minute, None = unlimited (see the field doc)."""
+    value = settings.hosted_upstream_per_minute
+    if value is None:
+        return None if settings.hosted_api_key else DEFAULT_HOSTED_UPSTREAM_PER_MINUTE
+    return None if math.isinf(value) else value
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -173,6 +210,8 @@ def _parse_host_list(raw: str) -> tuple[str, ...]:
 def for_hosted_http(settings: Settings) -> Settings:
     """Settings adjusted for the public, anonymous hosted HTTP endpoint (plan row A14):
     never forwards whatever `ADMINKIT_API_KEY` the host environment happens to have set for
-    other uses on the same box, and flips on the hosted-mode guards in `server.py`/`hosted.py`
-    (private-target refusal, per-client rate limit, request-size cap)."""
-    return replace(settings, api_key=None, hosted_http=True)
+    other uses on the same box -- only the dedicated service key `ADMINKIT_MCP_HOSTED_API_KEY`
+    when the operator opted in (else the endpoint stays anonymous) -- and flips on the
+    hosted-mode guards in `server.py`/`hosted.py`/`upstream.py` (private-target refusal,
+    per-client rate limit, request-size cap, shared upstream budget, no account tools)."""
+    return replace(settings, api_key=settings.hosted_api_key, hosted_http=True)

@@ -22,7 +22,9 @@ from mcp.server.fastmcp import FastMCP
 from adminkit_mcp import __version__
 from adminkit_mcp.client import AdminKitClient, ApiRateLimited
 from adminkit_mcp.config import Settings
+from adminkit_mcp.envelope import ToolResponse
 from adminkit_mcp.hosted import vet_hosted_target
+from adminkit_mcp.tools._assets import ASSETS_PAGE
 from adminkit_mcp.tools._common import rate_limited_response
 from adminkit_mcp.tools.check_domain import WHOIS_PAGE
 from adminkit_mcp.tools.check_domain import check_domain as _check_domain
@@ -48,14 +50,17 @@ from adminkit_mcp.tools.mac_vendor import mac_vendor as _mac_vendor
 from adminkit_mcp.tools.spf_validate import spf_validate as _spf_validate
 from adminkit_mcp.tools.subnet_calc import subnet_calc as _subnet_calc
 from adminkit_mcp.tools.user_agent import user_agent as _user_agent
+from adminkit_mcp.upstream import HostedBusy, hosted_busy_response
 
 
 def _rate_limit_aware[**P](
     fn: Callable[P, Awaitable[dict[str, Any]]],
 ) -> Callable[P, Awaitable[dict[str, Any]]]:
     """Turns an `ApiRateLimited` (API 429) that a tool did not handle itself into the standard
-    error envelope ("rate limited ... retry in N s") instead of a generic tool error. No retry.
-    `functools.wraps` keeps the signature and docstring FastMCP builds the tool schema from."""
+    error envelope ("rate limited ... retry in N s") instead of a generic tool error, and a
+    hosted-mode `HostedBusy` (shared upstream budget empty, or an upstream 429) into the
+    "hosted endpoint busy, retry in N s" envelope. No retry. `functools.wraps` keeps the
+    signature and docstring FastMCP builds the tool schema from."""
 
     @functools.wraps(fn)
     async def wrapper(*args: P.args, **kwargs: P.kwargs) -> dict[str, Any]:
@@ -63,8 +68,27 @@ def _rate_limit_aware[**P](
             return await fn(*args, **kwargs)
         except ApiRateLimited as exc:
             return rate_limited_response(fn.__name__, exc).to_dict()
+        except HostedBusy as exc:
+            return hosted_busy_response(fn.__name__, exc).to_dict()
 
     return wrapper
+
+
+def _hosted_account_refusal(tool: str) -> ToolResponse:
+    """Account tools on the public endpoint: it may carry the operator's service key
+    (ADMINKIT_MCP_HOSTED_API_KEY), whose organization is not the caller's, so they never
+    send a request there."""
+    return ToolResponse(
+        tool=tool,
+        status="skipped",
+        result={
+            "message": "The public hosted endpoint has no access to your AdminKit account; no "
+            "request was sent."
+        },
+        fix_hint="Run adminkit-mcp locally (pip install adminkit-mcp) with ADMINKIT_API_KEY set to "
+        "your own API key to read your assets.",
+        report_url=ASSETS_PAGE,
+    )
 
 
 def build_server(client: AdminKitClient, *, settings: Settings | None = None) -> FastMCP:
@@ -194,6 +218,8 @@ def build_server(client: AdminKitClient, *, settings: Settings | None = None) ->
         which assets are failing or need re-adding. Requires an
         AdminKit API key (ADMINKIT_API_KEY); without one it returns an "API key required"
         result and sends no request. Never creates, verifies, checks, or deletes anything."""
+        if hosted_mode:
+            return _hosted_account_refusal("list_assets").to_dict()
         return (await _list_assets(client)).to_dict()
 
     @mcp.tool()
@@ -206,6 +232,8 @@ def build_server(client: AdminKitClient, *, settings: Settings | None = None) ->
         Requires an AdminKit API key (ADMINKIT_API_KEY); without one it returns an "API key
         required" result and sends no request. An unknown id and another organization's id
         both return "asset not found". Never creates, verifies, checks, or deletes anything."""
+        if hosted_mode:
+            return _hosted_account_refusal("get_asset").to_dict()
         return (await _get_asset(client, asset_id)).to_dict()
 
     # --- Offline utilities (spec section 18.1/18.7): pure math over /v1/tools/*, no

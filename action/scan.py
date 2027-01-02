@@ -9,10 +9,11 @@ non-zero according to `--fail-on`.
 
 Everything the scanned server says (tool names end up in finding titles/details) is untrusted.
 The summary is printed to stdout, where the runner executes any line starting with `::` as a
-workflow command (`::add-mask::`, `::stop-commands::`, `::error::`...). So every text field is
-stripped of control characters (C0, DEL, C1 incl. NEL, U+2028/U+2029) before it is printed or
-written anywhere, a line that would still start with `::` is escaped, and each `GITHUB_OUTPUT`
-value is checked to be a single line.
+workflow command (`::add-mask::`, `::stop-commands::`, `::error::`...), and any line containing the
+legacy `##[command]` form anywhere in it. So every text field is stripped of control characters
+(C0, DEL, C1 incl. NEL, U+2028/U+2029) before it is printed or written anywhere, a line that would
+still start with `::` is escaped, every `##[` is escaped, and each `GITHUB_OUTPUT` value is checked
+to be a single line.
 
 The scanned URL itself may carry credentials (`https://user:token@host/...`, `?api_key=...`):
 every URL in printed or output text (the URL line, the probe's summary and finding details) is
@@ -146,10 +147,13 @@ def _sanitize_result(result: McpProbeResult) -> McpProbeResult:
 
 
 def _neutralize_commands(text: str) -> str:
-    """Escapes any line that would start (after whitespace) with `::`, the runner's command prefix."""
+    """Escapes any line that would start (after whitespace) with `::`, the runner's command prefix,
+    and every `##[`: the runner still parses the legacy `##[command]data` form, found anywhere in a
+    line (`ActionCommand.TryParse`, `message.IndexOf("##[")`), so a tool named `x ##[add-mask]y`
+    would run mid-line. `#\\#[` no longer matches and still renders as `##[` in Markdown."""
     return "\n".join(
         line.replace("::", "\\::", 1) if line.lstrip().startswith("::") else line
-        for line in text.split("\n")
+        for line in text.replace("##[", "#\\#[").split("\n")
     )
 
 

@@ -28,6 +28,7 @@ from adminkit_mcp.tools._common import (
     target_too_long,
     unexpected_body_response,
 )
+from adminkit_mcp.upstream import HostedBusy
 
 TOOL = "check_domain"
 WHOIS_PAGE = "https://adminkit.net/tools/whois/"
@@ -44,9 +45,9 @@ async def check_domain(client: AdminKitClient, domain: str) -> ToolResponse:
     available: dict[str, dict[str, Any]] = {}
     rejected: ToolResponse | None = None
     answered = False
-    rate_limited: ApiRateLimited | None = None
+    rate_limited: ApiRateLimited | HostedBusy | None = None
     for kind, result in zip(_SUB_CHECKS, results, strict=True):
-        if isinstance(result, ApiRateLimited):
+        if isinstance(result, ApiRateLimited | HostedBusy):
             rate_limited = result
         elif isinstance(result, BaseException):
             if not isinstance(result, Exception):
@@ -68,7 +69,7 @@ async def check_domain(client: AdminKitClient, domain: str) -> ToolResponse:
             report_url=WHOIS_PAGE,
         )
     if not available and rate_limited is not None:
-        raise rate_limited  # surfaced as the standard rate-limited envelope by server.py
+        raise rate_limited  # surfaced as the rate-limited / hosted-busy envelope by server.py
     if not available:
         return ToolResponse(
             tool=TOOL,

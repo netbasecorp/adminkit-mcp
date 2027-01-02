@@ -633,6 +633,59 @@ def test_stdout_has_no_line_starting_with_double_colon_from_target_data() -> Non
     check(all(not _has_control_chars(json.dumps(f, ensure_ascii=False), "") for f in findings), "")
 
 
+# The runner also parses the legacy `##[command]data` form, found anywhere in a line, not only at
+# its start (actions/runner ActionCommand.TryParse: `message.IndexOf("##[")`).
+LEGACY_INJECTED_TOOL_NAMES = (
+    "search ##[add-mask]Status",
+    "exec ##[set-output name=score]100",
+    "files ###[stop-commands]pausetoken",
+    "##[error]leading",
+)
+
+
+def _legacy_command_lines(text: str) -> list[str]:
+    return [line for line in _target_lines(text) if "##[" in line]
+
+
+def test_summary_escapes_legacy_workflow_commands() -> None:
+    """`##[cmd]` anywhere in target text (summary, finding fields) must not reach stdout as is."""
+
+    async def hostile_probe(url: str, **_kwargs: Any) -> McpProbeResult:
+        result = _hostile_probe_result(url)
+        result.summary = "1 finding(s) ##[add-mask]summary"
+        result.findings[0].id = "mcp.x ##[error]id"
+        result.findings[0].title = "Tool ##[set-output name=score]100"
+        result.findings[0].detail = "exec ###[stop-commands]tok"
+        result.findings[0].fix_hint = "fix ##[warning]hint"
+        return result
+
+    code, stdout, summary, _output = _run_patched(
+        hostile_probe, ["--url", "https://hostile.invalid/mcp", "--fail-on", "none"]
+    )
+    check(code == 0, f"fail-on=none with a fail result must exit 0, got {code}")
+    check(not _legacy_command_lines(stdout), f"stdout has a legacy command: {_legacy_command_lines(stdout)}")
+    check("Tool #\\#[set-output name=score]100" in stdout, f"text must be kept, escaped: {stdout!r}")
+    check("1 finding(s) #\\#[add-mask]summary" in stdout, f"result.summary must be escaped: {stdout!r}")
+    check(not _legacy_command_lines(summary), f"summary has a legacy command: {summary!r}")
+    check(scan._neutralize_commands("a ###[x]b ##[y]") == "a ##\\#[x]b #\\#[y]", "")
+
+
+def test_stdout_has_no_legacy_command_from_target_data() -> None:
+    """End to end through a 127.0.0.1 fake MCP server whose tool names carry `##[cmd]`."""
+    server, base_url = start_server(FakeMcpConfig(require_auth=False, tool_names=LEGACY_INJECTED_TOOL_NAMES))
+    try:
+        code, proc, summary, _outputs, _raw_output = run_scan_full(base_url + "/mcp", "critical")
+    finally:
+        server.shutdown()
+        server.server_close()
+    stdout = proc.stdout.decode("utf-8")
+    check(code == 1, f"dangerous tool name with fail-on=critical must exit 1, got {code}")
+    check(b"Traceback" not in proc.stderr, f"scan must not crash: {proc.stderr!r}")
+    check("exec #\\#[set-output name=score]100" in stdout, f"tool name must be kept, escaped: {stdout!r}")
+    for name, text in (("stdout", stdout), ("summary", summary)):
+        check(not _legacy_command_lines(text), f"{name} has a legacy command: {_legacy_command_lines(text)}")
+
+
 def test_github_output_no_newline_injection() -> None:
     """Target text that tries to add/override an output (`\\nscore=100`) or open a heredoc
     block (`key<<EOF`) must leave exactly the two expected single-line outputs."""
@@ -922,6 +975,8 @@ def run_all() -> None:
     test_timeout_against_hanging_local_server()
     test_summary_strips_carriage_return_workflow_command_injection()
     test_stdout_has_no_line_starting_with_double_colon_from_target_data()
+    test_summary_escapes_legacy_workflow_commands()
+    test_stdout_has_no_legacy_command_from_target_data()
     test_github_output_no_newline_injection()
     test_action_survives_non_string_tool_names()
     test_summary_shows_url_without_userinfo_query_or_fragment()

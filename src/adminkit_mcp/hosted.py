@@ -51,6 +51,7 @@ from adminkit_mcp.probe.targets import (
     normalize_target_url,
 )
 from adminkit_mcp.ratelimit import PerClientRateLimiter
+from adminkit_mcp.upstream import UPSTREAM_CLIENT
 
 
 async def vet_hosted_target(
@@ -205,7 +206,9 @@ class ClientRateLimitMiddleware:
     SDK already wires in via `max_request_body_size`). The client is identified by
     `scope_client_ip` under `policy` (default: the TCP peer, no forwarding header trusted).
     The same key is set in `RESOLVER_CLIENT` for the rest of the request, so the hosted target
-    guard can cap how many DNS lookups one client holds in the shared resolver pool."""
+    guard can cap how many DNS lookups one client holds in the shared resolver pool, and in
+    `UPSTREAM_CLIENT`, so one client only gets its share of the shared Check API budget
+    (`upstream.UpstreamBudget`)."""
 
     def __init__(
         self, app: ASGIApp, limiter: PerClientRateLimiter, policy: ClientIpPolicy | None = None
@@ -233,9 +236,11 @@ class ClientRateLimitMiddleware:
             await response(scope, receive, send)
             return
         token = RESOLVER_CLIENT.set(client_key)
+        upstream_token = UPSTREAM_CLIENT.set(client_key)
         try:
             await self._app(scope, receive, send)
         finally:
+            UPSTREAM_CLIENT.reset(upstream_token)
             RESOLVER_CLIENT.reset(token)
 
 

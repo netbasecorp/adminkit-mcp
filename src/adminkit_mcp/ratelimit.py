@@ -87,7 +87,8 @@ class PerClientRateLimiter:
     def __contains__(self, key: object) -> bool:
         return key in self._buckets
 
-    def allow(self, key: str) -> bool:
+    def _bucket(self, key: str) -> RateLimiter:
+        """`key`'s bucket, marked most recently used (created, evicting the LRU one, if new)."""
         bucket = self._buckets.get(key)
         if bucket is not None:
             self._buckets.move_to_end(key)
@@ -96,7 +97,15 @@ class PerClientRateLimiter:
                 self._buckets.popitem(last=False)
             bucket = RateLimiter(self._rate, self._burst)
             self._buckets[key] = bucket
-        return bucket.try_acquire()
+        return bucket
+
+    def allow(self, key: str) -> bool:
+        return self._bucket(key).try_acquire()
+
+    def seconds_until_available(self, key: str) -> float:
+        """Seconds until `key` may take a token (0.0 = now), without consuming one, so a caller
+        that must pass two limiters can check both before taking from either."""
+        return self._bucket(key).seconds_until_available()
 
     def retry_after(self, key: str) -> int:
         """Whole seconds (>= 1) until `key` may send another request, for an HTTP `Retry-After`

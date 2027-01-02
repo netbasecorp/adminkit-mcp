@@ -12,15 +12,16 @@ import re
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from types import TracebackType
-from typing import Any, Self
+from typing import Any, NoReturn, Self
 
 import httpx
 
 from adminkit_mcp import __version__
 from adminkit_mcp.bounds import MAX_MESSAGE_LENGTH, MAX_RESPONSE_BYTES
-from adminkit_mcp.config import Settings
+from adminkit_mcp.config import Settings, hosted_upstream_budget_per_minute
 from adminkit_mcp.jsonbody import response_json
 from adminkit_mcp.ratelimit import RateLimiter
+from adminkit_mcp.upstream import HostedBusy, UpstreamBudget
 
 API_KEY_HEADER = "X-API-Key"
 USER_AGENT = f"adminkit-mcp/{__version__}"
@@ -233,6 +234,11 @@ def error_detail(response: httpx.Response) -> str:
 class AdminKitClient:
     """Owns the two httpx clients (API, fallback site) and a shared rate limiter.
 
+    `upstream_budget` is set only for the public hosted endpoint (plan row A14): every Check
+    API call must then fit that shared budget (`HostedBusy` otherwise, no request sent), and a
+    429 from the API or the site becomes `HostedBusy` too, so hosted users see "endpoint busy,
+    retry in N s" rather than a raw upstream rate limit.
+
     Tests inject their own `httpx.AsyncClient` instances (built with a `MockTransport`)
     instead of calling `from_settings`, so no real network call is ever reachable.
     """
@@ -243,10 +249,12 @@ class AdminKitClient:
         site_client: httpx.AsyncClient,
         *,
         rate_limiter: RateLimiter | None = None,
+        upstream_budget: UpstreamBudget | None = None,
     ) -> None:
         self._api_client = api_client
         self._site_client = site_client
         self._rate_limiter = rate_limiter or RateLimiter(rate=5.0, burst=5.0)
+        self._upstream_budget = upstream_budget
 
     @classmethod
     def from_settings(cls, settings: Settings) -> Self:
@@ -267,7 +275,8 @@ class AdminKitClient:
         # admits a request, so every call would wait forever.
         rate = settings.rate_limit_per_second
         rate_limiter = RateLimiter(rate=rate, burst=max(1.0, rate))
-        return cls(api_client, site_client, rate_limiter=rate_limiter)
+        budget = UpstreamBudget(hosted_upstream_budget_per_minute(settings)) if settings.hosted_http else None
+        return cls(api_client, site_client, rate_limiter=rate_limiter, upstream_budget=budget)
 
     @property
     def has_api_key(self) -> bool:
@@ -294,7 +303,11 @@ class AdminKitClient:
         """Call `/v1/...` on the Check API. Raises `ApiUnavailable` on 404/501, `ApiOutage` (a
         subclass of `ApiUnavailable`) on a transport error or any other 5xx, and
         `ApiRateLimited` on 429 (never retried automatically). The request is bounded by `_send`
-        (overall deadline, 8 MiB body cap), both reported as `ApiOutage`."""
+        (overall deadline, 8 MiB body cap), both reported as `ApiOutage`. In hosted mode raises
+        `HostedBusy` instead of sending when the upstream budget is empty, and instead of
+        `ApiRateLimited` on a 429."""
+        if self._upstream_budget is not None:
+            self._upstream_budget.take()
         await self._rate_limiter.acquire()
         try:
             response = await _send(self._api_client, method, path, **kwargs)
@@ -303,7 +316,7 @@ class AdminKitClient:
         if response.status_code in (404, 501):
             raise ApiUnavailable(response.status_code, error_detail(response))
         if response.status_code == 429:
-            raise ApiRateLimited(response)
+            self._raise_rate_limited(response)
         if response.status_code >= 500:
             raise ApiOutage(response.status_code, error_detail(response), response=response)
         response.raise_for_status()
@@ -320,11 +333,20 @@ class AdminKitClient:
         except httpx.TransportError as exc:
             raise ApiOutage(0, type(exc).__name__) from exc
         if response.status_code == 429:
-            raise ApiRateLimited(response)
+            self._raise_rate_limited(response)
         if response.status_code >= 500:
             raise ApiOutage(response.status_code, error_detail(response), response=response)
         response.raise_for_status()
         return response
+
+    def _raise_rate_limited(self, response: httpx.Response) -> NoReturn:
+        limited = ApiRateLimited(response)
+        if self._upstream_budget is not None:
+            # Hosted: the 429 is about this server's shared egress (or service key), not the
+            # caller, so it is reported as the endpoint being busy, with the upstream's wait.
+            wait = limited.retry_after_seconds
+            raise HostedBusy("upstream", None if wait is None else max(1, wait)) from None
+        raise limited
 
 
 async def _send(http: httpx.AsyncClient, method: str, path: str, **kwargs: Any) -> httpx.Response:
